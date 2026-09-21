@@ -39,6 +39,8 @@ class GitDiffApp(tk.Tk):
         self.title(f"{const.APP_NAME}")
         # キュー（ログや進行状況をスレッドから受け取る）
         self.log_queue = queue.Queue()
+        # キュー（ワーカースレッドからの画面更新依頼を受け取る）
+        self.ui_queue = queue.Queue()
         # ウィジットの生成
         self._create_widgets()
         # データ初期化
@@ -240,12 +242,9 @@ class GitDiffApp(tk.Tk):
             frmExecuteButtons, text="中断", command=self.stop, width=10
         )
         self.stop_button.pack(side=tk.RIGHT, padx=(5,20), pady=2)
-        self.restart_button = tk.Button(
-            frmExecuteButtons, text="再開", command=self.resume, width=10
-        )
-        self.restart_button.pack(side=tk.RIGHT, padx=5, pady=2)
+        # 一時停止と再開は1つのボタンでトグルする
         self.pause_button = tk.Button(
-            frmExecuteButtons, text="一時停止", command=self.pause, width=10
+            frmExecuteButtons, text=const.BUTTON_PAUSE, command=self.toggle_pause, width=10
         )
         self.pause_button.pack(side=tk.RIGHT, padx=5, pady=2)
 
@@ -330,8 +329,7 @@ class GitDiffApp(tk.Tk):
         self.commit_radio.config(state = tk.DISABLED)
         self.uncommitted_radio.config(state = tk.DISABLED)
 
-        self.pause_button.config(state = tk.NORMAL)
-        self.restart_button.config(state = tk.NORMAL)
+        self.pause_button.config(state = tk.NORMAL, text = const.BUTTON_PAUSE)
         self.stop_button.config(state = tk.NORMAL)
 
         self.execute_button.config(state = tk.DISABLED)
@@ -361,8 +359,7 @@ class GitDiffApp(tk.Tk):
         self.commit_radio.config(state = tk.NORMAL)
         self.uncommitted_radio.config(state = tk.NORMAL)
 
-        self.pause_button.config(state = tk.DISABLED)
-        self.restart_button.config(state = tk.DISABLED)
+        self.pause_button.config(state = tk.DISABLED, text = const.BUTTON_PAUSE)
         self.stop_button.config(state = tk.DISABLED)
 
         self.execute_button.config(state = tk.NORMAL)
@@ -445,6 +442,13 @@ class GitDiffApp(tk.Tk):
         while not self.log_queue.empty():
             message = self.log_queue.get()
             self.log(message)
+        # ワーカースレッドから依頼された画面更新をメインスレッドで実行する
+        while not self.ui_queue.empty():
+            func = self.ui_queue.get()
+            try:
+                func()
+            except Exception as e:
+                self.log(f"画面更新エラー: {e}")
         self.after(100, self.update_log)
 
     def select_git_folder(self):
@@ -634,13 +638,24 @@ class GitDiffApp(tk.Tk):
                     target=self._execute_worker_local, args=(diff_file,), daemon=True
                 ).start()
         except Exception as e:
-            if self.is_running:
-                self.is_running = False
-                self.is_abandoned = True # 中断フラグを立てる
-                self.paused.set()  # 一時停止解除
-                self._set_waiting_status()
+            # スレッド開始前のエラーはここで待機状態に戻す
+            self.is_running = False
+            self.is_abandoned = True # 中断フラグを立てる
+            self.paused.set()  # 一時停止解除
+            self._set_waiting_status()
             messagebox.showerror("エラー", str(e))
             self.log_queue.put(f"実行エラー: {e}")
+
+    def toggle_pause(self):
+        """
+        一時停止と再開の切り替え
+        """
+        if not self.is_running:
+            return
+        if self.paused.is_set():
+            self.pause()
+        else:
+            self.resume()
 
     def pause(self):
         """
@@ -648,30 +663,65 @@ class GitDiffApp(tk.Tk):
         """
         if self.is_running:
             self.paused.clear()  # 一時停止
+            self.pause_button.config(text=const.BUTTON_RESUME)
             self.log_queue.put("処理を一時停止しました")
-    
+
     def resume(self):
         """
         処理の再開
         """
         if self.is_running:
             self.paused.set()  # 再開
+            self.pause_button.config(text=const.BUTTON_PAUSE)
             self.log_queue.put("処理を再開しました")
-    
+
     def stop(self):
         """
         処理の中断
+        中断フラグを立てて、一時停止で待機中のワーカーを解放する
+        ボタンなどの状態はワーカー側の終了処理(_finish_execution)で待機状態に戻す
         """
         if self.is_running:
-            self.is_running = False
             self.is_abandoned = True # 中断フラグを立てる
-            self.paused.set()  # 一時停止解除
+            self.is_running = False
+            self.paused.set()  # 一時停止解除（待機中のワーカーを解放する）
+            # 中断を受け付けたことがわかるように、この2つは先に非活性にする
+            self.pause_button.config(state=tk.DISABLED, text=const.BUTTON_PAUSE)
+            self.stop_button.config(state=tk.DISABLED)
             self.log_queue.put("処理を中断しました")
+
+    def _finish_execution(self):
+        """
+        実行終了時の共通処理
+        中断・エラー・正常終了のいずれの場合も必ずここを通す
+        ワーカースレッドから呼ばれるため、画面の更新はメインスレッドに依頼する
+        """
+        self.is_running = False
+        self.paused.set()  # 一時停止の状態を残さない
+        is_abandoned = self.is_abandoned
+        if is_abandoned:
+            self.log_queue.put("処理が中断されました")
+        else:
+            self.log_queue.put("完了しました")
+            self.log_queue.put(self.diff_dir)
+        # tkinterはスレッドセーフではないため、画面の更新はメインスレッドに依頼する
+        self.ui_queue.put(lambda: self._after_execution(is_abandoned))
+
+    def _after_execution(self, is_abandoned):
+        """
+        実行終了後の画面更新（メインスレッドで実行する）
+        """
+        # 待機状態に戻す
+        self._set_waiting_status()
+        if is_abandoned:
+            return
+        if messagebox.askyesno(
+            "完了", f"作業フォルダを開きますか？\n{self.diff_dir}"
+        ):
+            self.open_result()
 
     def _execute_worker(self, diff1, diff2, diff_file):
         try:
-            # 実行時状態にする
-            self._set_execute_status()
             # 差分一覧ファイルを作成
             param = ["git", "diff", "--name-only", diff1, diff2]
             with open(diff_file, "w", encoding="utf-8") as df:
@@ -693,24 +743,13 @@ class GitDiffApp(tk.Tk):
             self.file_copy_from_commit(diff1, diff_file)
             # コミット2のコピー
             self.file_copy_from_commit(diff2, diff_file)
-
-            # 完了通知
-            self.is_running = False
-            if self.is_abandoned:
-                self.log_queue.put("処理が中断されました")
-                return
-            
-            self.log_queue.put("完了しました")
-            self.log_queue.put(self.diff_dir)
-            # 待機状態に戻す
-            self._set_waiting_status()
-
-            if messagebox.askyesno(
-                "完了", f"作業フォルダを開きますか？\n{self.diff_dir}"
-            ):
-                self.open_result()
         except Exception as e:
-            self.log_queue.put(str(e))
+            # エラー時も中断扱いにする
+            self.is_abandoned = True
+            self.log_queue.put(f"実行エラー: {e}")
+        finally:
+            # 中断・エラー・正常終了のいずれの場合も必ず待機状態に戻す
+            self._finish_execution()
 
     def _execute_worker_local(self, diff_file):
         """
@@ -747,23 +786,13 @@ class GitDiffApp(tk.Tk):
             self.file_copy_from_commit("HEAD", diff_file)
             # ローカルのコピー
             self.file_copy_from_local(diff_file)
-
-            # 完了通知
-            self.is_running = False
-            if self.is_abandoned:
-                self.log_queue.put("処理が中断されました")
-                return
-            self.log_queue.put("完了しました")
-            self.log_queue.put(self.diff_dir)
-            # 待機状態に戻す
-            self._set_waiting_status()
-
-            if messagebox.askyesno(
-                "完了", f"作業フォルダを開きますか？\n{self.diff_dir}"
-            ):
-                self.open_result()
         except Exception as e:
-            self.log_queue.put(str(e))
+            # エラー時も中断扱いにする
+            self.is_abandoned = True
+            self.log_queue.put(f"実行エラー: {e}")
+        finally:
+            # 中断・エラー・正常終了のいずれの場合も必ず待機状態に戻す
+            self._finish_execution()
 
     def file_copy_from_local(self, diff_file):
         """
@@ -959,10 +988,9 @@ class GitDiffApp(tk.Tk):
             if messagebox.askyesno(
                 "確認", f"{lines}件の差分が見つかりました。処理を続行しますか？"
             ) is False:
+                # 画面の状態は呼び出し元の終了処理(_finish_execution)で戻す
                 self.is_running = False
                 self.is_abandoned = True
-                self.log_queue.put("処理が中断されました")
-                self._set_waiting_status()
                 return False
             return True
         return True

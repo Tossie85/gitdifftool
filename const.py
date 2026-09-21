@@ -1,5 +1,5 @@
 APP_NAME = 'ぎっとさぶん (diff and copy tool for git project)'
-VERSION = '0.3.1'
+VERSION = '0.3.2'
  
 
 # 取得する差分コミット数の上限
@@ -36,6 +36,8 @@ LABEL_USER_SETTINGS_COMMIT_NUM = '取得するコミット数の上限'
 LABEL_USER_SETTINGS_DIFF_FILE_NUM = '比較前アラートを表示する差分ファイル数閾値'
 LABEL_USER_SETTINGS_MERGE_OPTION = 'マージコミットオプション'
 BUTTON_SAVE = '保存'
+BUTTON_PAUSE = '一時停止'
+BUTTON_RESUME = '再開'
 
 # user_settingsのキー名
 US_KEY_CURRENT_WS = 'current_workspace'
