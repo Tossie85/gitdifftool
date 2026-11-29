@@ -17,6 +17,19 @@ from modal import user_settings_modal
 import modal.ws_modal as ws_modal
 import modal.copy_ignore_list_modal as copy_ignore_list_modal
 import const
+from core import run_state
+from core.confirm import ConfirmRequest
+from core.git_service import GitService
+from core.run_state import Action, RunState
+
+# 実行結果
+OUTCOME_COMPLETED = "completed"  # 正常終了
+OUTCOME_ABORTED = "aborted"  # 中断
+OUTCOME_ERROR = "error"  # エラー終了
+
+# ワーカーの死亡を検知してから待機状態に戻すまでの猶予（update_logの呼び出し回数）
+# 終了イベントがui_queueに積まれている途中を誤検知しないための猶予。
+DEAD_WORKER_GRACE_TICKS = 5
 
 # コールバック定数
 CALLBACK_SELECTED_WS = "selected_ws"
@@ -43,6 +56,8 @@ class GitDiffApp(tk.Tk):
         self.ui_queue = queue.Queue()
         # ウィジットの生成
         self._create_widgets()
+        # 実行状態の初期化（データ初期化より先に行う）
+        self._init_run_state()
         # データ初期化
         self._data_init()
         # ワークスペース選択モーダルの表示
@@ -70,12 +85,29 @@ class GitDiffApp(tk.Tk):
         self.ws_name = ""
         self.branch1_combo.set("")
         self.branch2_combo.set("")
-        # 処理中フラグ
-        self.is_running = False
-        # 一時停止処理のためのイベント
+
+    def _init_run_state(self):
+        """
+        実行状態の初期化
+
+        _data_init() とは分けている。
+        _data_init() はワークスペース切り替え時(load_settings)にも呼ばれるため、
+        ここに実行状態を置くと、実行中にワークスペースを切り替えたときに
+        状態が待機中に戻され、ワーカーが動いているのに
+        操作可能な画面になってしまう。
+        """
+        # 実行状態の正本。書き換えるのはUIスレッドの_transition()だけ。
+        self.state = RunState.IDLE
+        # 一時停止処理のためのイベント（セットされている間は処理が進む）
         self.paused = threading.Event()
         self.paused.set()
-        self.is_abandoned = False # 中断フラグ
+        # 中断要求。ワーカースレッドは読み取り専用で参照する。
+        self.cancel_event = threading.Event()
+        # 実行中のワーカースレッド（ウォッチドッグで生存を監視する）
+        self.worker_thread = None
+        # ワーカーが死んでいると判定した連続回数
+        self._dead_worker_ticks = 0
+        self._apply_state(self.state)
 
     def load_settings(self):
         """
@@ -278,7 +310,38 @@ class GitDiffApp(tk.Tk):
         # ウィンドウサイズと位置の設定
         self.geometry(f"+{const.MAIN_GEO['x']}+{const.MAIN_GEO['y']}")
 
-        self._set_waiting_status()
+        self._register_state_widgets()
+
+    def _register_state_widgets(self):
+        """
+        実行状態に応じて活性/非活性を切り替えるウィジェットを登録する
+
+        core.run_state.StateView の項目名と対応させている。
+        """
+        # Gitフォルダ・出力フォルダ・ブランチ・コミット・比較方法
+        self._settings_widgets = (
+            self.git_folder_entry,
+            self.select_git_folder_button,
+            self.output_folder_entry,
+            self.select_output_folder_button,
+            self.branch1_combo,
+            self.branch2_combo,
+            self.update_branch_button,
+            self.commit1_combo,
+            self.commit2_combo,
+            self.update_commit_button,
+            self.branch_radio,
+            self.commit_radio,
+            self.uncommitted_radio,
+        )
+        self._execute_widgets = (self.execute_button,)
+        self._log_tool_widgets = (
+            self.show_result_button,
+            self.clear_log_button,
+            self.save_log_button,
+        )
+        self._pause_widgets = (self.pause_button,)
+        self._stop_widgets = (self.stop_button,)
 
 
     def create_menus(self):
@@ -306,66 +369,61 @@ class GitDiffApp(tk.Tk):
             command=self.show_user_settings_modal,
         )
 
-    def _set_execute_status(self):
+    def _apply_state(self, state):
         """
-        実行時状態
+        実行状態を画面に一括反映する（UIスレッド専用）
+
+        ウィジェットの活性状態を書き換えるのはこのメソッドだけ。
+        0.3.2 では _set_execute_status / _set_waiting_status が
+        20個以上のウィジェットを順番にconfigしていたため、
+        途中で1つでも例外が出ると残りが非活性のまま取り残されていた。
+        ここでは1つの失敗が他に波及しないよう個別に捕捉する。
+
+        Args:
+            state (RunState): 反映する状態
         """
+        view = run_state.view_for(state)
+        groups = (
+            (self._settings_widgets, view.settings),
+            (self._execute_widgets, view.execute),
+            (self._log_tool_widgets, view.log_tools),
+            (self._pause_widgets, view.pause),
+            (self._stop_widgets, view.stop),
+        )
+        for widgets, enabled in groups:
+            target = tk.NORMAL if enabled else tk.DISABLED
+            for widget in widgets:
+                try:
+                    widget.config(state=target)
+                except Exception as e:
+                    self.log_queue.put(f"画面更新エラー: {e}")
+        label = const.BUTTON_RESUME if view.show_resume_label else const.BUTTON_PAUSE
+        try:
+            self.pause_button.config(text=label)
+        except Exception as e:
+            self.log_queue.put(f"画面更新エラー: {e}")
 
-        self.git_folder_entry.config(state = tk.DISABLED)
-        self.select_git_folder_button.config(state = tk.DISABLED)
-        
-        self.output_folder_entry.config(state = tk.DISABLED)
-        self.select_output_folder_button.config(state = tk.DISABLED)
-        
-        self.branch1_combo.config(state = tk.DISABLED)
-        self.branch2_combo.config(state = tk.DISABLED)
-        self.update_branch_button.config(state = tk.DISABLED)
-
-        self.commit1_combo.config(state = tk.DISABLED)
-        self.commit2_combo.config(state = tk.DISABLED)
-        self.update_commit_button.config(state = tk.DISABLED)
-
-        self.branch_radio.config(state = tk.DISABLED)
-        self.commit_radio.config(state = tk.DISABLED)
-        self.uncommitted_radio.config(state = tk.DISABLED)
-
-        self.pause_button.config(state = tk.NORMAL, text = const.BUTTON_PAUSE)
-        self.stop_button.config(state = tk.NORMAL)
-
-        self.execute_button.config(state = tk.DISABLED)
-        self.show_result_button.config(state = tk.DISABLED)
-        self.clear_log_button.config(state = tk.DISABLED)
-        self.save_log_button.config(state = tk.DISABLED)
-
-    def _set_waiting_status(self):
+    def _transition(self, action, log_message=None):
         """
-        待機状態
+        実行状態を遷移させ、画面に反映する（UIスレッド専用）
+
+        許可されていない操作は何もせずFalseを返す（例外にしない）。
+
+        Args:
+            action (Action): 操作
+            log_message (str | None): 遷移できた場合に出力するログ
+
+        Returns:
+            bool: 遷移したかどうか
         """
-        self.git_folder_entry.config(state = tk.NORMAL)
-        self.select_git_folder_button.config(state = tk.NORMAL)
-        
-        self.output_folder_entry.config(state = tk.NORMAL)
-        self.select_output_folder_button.config(state = tk.NORMAL)
-        
-        self.branch1_combo.config(state = tk.NORMAL)
-        self.branch2_combo.config(state = tk.NORMAL)
-        self.update_branch_button.config(state = tk.NORMAL)
-
-        self.commit1_combo.config(state = tk.NORMAL)
-        self.commit2_combo.config(state = tk.NORMAL)
-        self.update_commit_button.config(state = tk.NORMAL)
-        
-        self.branch_radio.config(state = tk.NORMAL)
-        self.commit_radio.config(state = tk.NORMAL)
-        self.uncommitted_radio.config(state = tk.NORMAL)
-
-        self.pause_button.config(state = tk.DISABLED, text = const.BUTTON_PAUSE)
-        self.stop_button.config(state = tk.DISABLED)
-
-        self.execute_button.config(state = tk.NORMAL)
-        self.show_result_button.config(state = tk.NORMAL)
-        self.clear_log_button.config(state = tk.NORMAL)
-        self.save_log_button.config(state = tk.NORMAL)
+        next_state = run_state.next_state(self.state, action)
+        if next_state is None:
+            return False
+        self.state = next_state
+        self._apply_state(next_state)
+        if log_message:
+            self.log_queue.put(log_message)
+        return True
 
     def show_select_workspace_modal(self):
         """
@@ -444,12 +502,57 @@ class GitDiffApp(tk.Tk):
             self.log(message)
         # ワーカースレッドから依頼された画面更新をメインスレッドで実行する
         while not self.ui_queue.empty():
-            func = self.ui_queue.get()
+            item = self.ui_queue.get()
             try:
-                func()
+                if isinstance(item, ConfirmRequest):
+                    self._handle_confirm_request(item)
+                else:
+                    item()
             except Exception as e:
                 self.log(f"画面更新エラー: {e}")
+        # ワーカーが終了イベントを残さず死んでいないかを監視する
+        self._watch_worker()
         self.after(100, self.update_log)
+
+    def _handle_confirm_request(self, request):
+        """
+        ワーカースレッドからの確認要求に応答する（UIスレッド専用）
+
+        ダイアログの表示で例外が出てもワーカーを必ず解放する。
+        （解放し忘れるとワーカーが応答待ちのまま残り、
+          画面が実行中の状態で固着する）
+
+        Args:
+            request (ConfirmRequest): 確認要求
+        """
+        answer = request.default
+        try:
+            answer = messagebox.askyesno("確認", request.message)
+        finally:
+            request.answer(answer)
+
+    def _watch_worker(self):
+        """
+        ワーカースレッドの生存を監視し、異常終了していれば待機状態に戻す
+
+        0.3.2 ではワーカーが _finish_execution() に到達せずに終了すると
+        全ボタンが非活性のまま固着し、アプリが操作不能になっていた。
+        終了イベントの取りこぼしに対する保険としてここで強制的に復帰させる。
+        """
+        if self.state is RunState.IDLE:
+            self._dead_worker_ticks = 0
+            return
+        thread = self.worker_thread
+        if thread is not None and thread.is_alive():
+            self._dead_worker_ticks = 0
+            return
+        # 終了イベントがui_queueに積まれている最中を誤検知しないよう猶予を置く
+        self._dead_worker_ticks += 1
+        if self._dead_worker_ticks < DEAD_WORKER_GRACE_TICKS:
+            return
+        self._dead_worker_ticks = 0
+        self.log_queue.put("ワーカースレッドが終了処理を残さず終了したため、待機状態に戻します")
+        self._transition(Action.FINISH)
 
     def select_git_folder(self):
         """
@@ -572,15 +675,16 @@ class GitDiffApp(tk.Tk):
         TODO: gitコマンドの実行ログを出力する
         TODO: gitコマンドの実行でエラーが発生したときのエラー処理を追加する
         """
-        if self.is_running:
+        if run_state.is_busy(self.state):
             messagebox.showinfo("情報", "現在処理中です。しばらくお待ちください。")
             return
-        self._set_execute_status()
 
-        # 処理中フラグを立てる
-        self.is_running = True
-        self.is_abandoned = False # 中断フラグを解除
+        # 前回の実行の名残を消してから実行中状態へ遷移する
+        self.cancel_event.clear()
         self.paused.set()  # 一時停止解除
+        self.worker_thread = None
+        self._dead_worker_ticks = 0
+        self._transition(Action.EXECUTE)
 
         try:
             self.repo_path = self.git_folder_entry.get()
@@ -628,92 +732,107 @@ class GitDiffApp(tk.Tk):
 
             # 重い処理は別スレッドで実行
             if diff_ways != SELECT_DIFF_PRECOMMIT:
-                threading.Thread(
+                self.worker_thread = threading.Thread(
                     target=self._execute_worker,
                     args=(diff1, diff2, diff_file),
                     daemon=True,
-                ).start()
+                )
             else:
-                threading.Thread(
+                self.worker_thread = threading.Thread(
                     target=self._execute_worker_local, args=(diff_file,), daemon=True
-                ).start()
+                )
+            self.worker_thread.start()
         except Exception as e:
             # スレッド開始前のエラーはここで待機状態に戻す
-            self.is_running = False
-            self.is_abandoned = True # 中断フラグを立てる
+            self.worker_thread = None
             self.paused.set()  # 一時停止解除
-            self._set_waiting_status()
+            self._transition(Action.FINISH)
             messagebox.showerror("エラー", str(e))
             self.log_queue.put(f"実行エラー: {e}")
 
     def toggle_pause(self):
         """
         一時停止と再開の切り替え
+
+        状態そのものを判定の根拠にする。
+        （0.3.2 は paused イベントの状態から判定していたため、
+          終了処理でイベントが解除されるとボタン表示と実体がずれた）
         """
-        if not self.is_running:
-            return
-        if self.paused.is_set():
+        if self.state is RunState.RUNNING:
             self.pause()
-        else:
+        elif self.state is RunState.PAUSED:
             self.resume()
 
     def pause(self):
         """
         処理の一時停止
         """
-        if self.is_running:
-            self.paused.clear()  # 一時停止
-            self.pause_button.config(text=const.BUTTON_RESUME)
-            self.log_queue.put("処理を一時停止しました")
+        if self._transition(Action.PAUSE, "処理を一時停止しました"):
+            self.paused.clear()
 
     def resume(self):
         """
         処理の再開
         """
-        if self.is_running:
-            self.paused.set()  # 再開
-            self.pause_button.config(text=const.BUTTON_PAUSE)
-            self.log_queue.put("処理を再開しました")
+        if self._transition(Action.RESUME, "処理を再開しました"):
+            self.paused.set()
 
     def stop(self):
         """
         処理の中断
-        中断フラグを立てて、一時停止で待機中のワーカーを解放する
-        ボタンなどの状態はワーカー側の終了処理(_finish_execution)で待機状態に戻す
-        """
-        if self.is_running:
-            self.is_abandoned = True # 中断フラグを立てる
-            self.is_running = False
-            self.paused.set()  # 一時停止解除（待機中のワーカーを解放する）
-            # 中断を受け付けたことがわかるように、この2つは先に非活性にする
-            self.pause_button.config(state=tk.DISABLED, text=const.BUTTON_PAUSE)
-            self.stop_button.config(state=tk.DISABLED)
-            self.log_queue.put("処理を中断しました")
 
-    def _finish_execution(self):
+        中断要求を立てて、一時停止で待機中のワーカーを解放する。
+        画面は中断受付状態(STOPPING)になり、
+        ワーカーの終了後に待機状態(IDLE)へ戻る。
+        """
+        if self._transition(Action.STOP, "処理を中断しました"):
+            self.cancel_event.set()
+            self.paused.set()  # 一時停止解除（待機中のワーカーを解放する）
+
+    def _should_abort(self):
+        """
+        中断要求を確認し、一時停止中なら解除されるまで待つ（ワーカースレッド用）
+
+        Returns:
+            bool: 中断すべきなら True
+        """
+        if self.cancel_event.is_set():
+            return True
+        # 中断時はstop()がpausedをセットするため、ここで固まることはない
+        self.paused.wait()
+        return self.cancel_event.is_set()
+
+    def _finish_execution(self, outcome):
         """
         実行終了時の共通処理
         中断・エラー・正常終了のいずれの場合も必ずここを通す
         ワーカースレッドから呼ばれるため、画面の更新はメインスレッドに依頼する
+
+        Args:
+            outcome (str): OUTCOME_COMPLETED / OUTCOME_ABORTED / OUTCOME_ERROR
         """
-        self.is_running = False
         self.paused.set()  # 一時停止の状態を残さない
-        is_abandoned = self.is_abandoned
-        if is_abandoned:
-            self.log_queue.put("処理が中断されました")
-        else:
+        if outcome == OUTCOME_COMPLETED:
             self.log_queue.put("完了しました")
             self.log_queue.put(self.diff_dir)
+        elif outcome == OUTCOME_ERROR:
+            self.log_queue.put("エラーが発生したため処理を終了しました")
+        else:
+            self.log_queue.put("処理が中断されました")
         # tkinterはスレッドセーフではないため、画面の更新はメインスレッドに依頼する
-        self.ui_queue.put(lambda: self._after_execution(is_abandoned))
+        self.ui_queue.put(lambda: self._after_execution(outcome))
 
-    def _after_execution(self, is_abandoned):
+    def _after_execution(self, outcome):
         """
         実行終了後の画面更新（メインスレッドで実行する）
+
+        Args:
+            outcome (str): OUTCOME_COMPLETED / OUTCOME_ABORTED / OUTCOME_ERROR
         """
-        # 待機状態に戻す
-        self._set_waiting_status()
-        if is_abandoned:
+        # ダイアログの前に待機状態へ戻す。
+        # 後に置くと、ダイアログで例外が出たときに画面が固着する。
+        self._transition(Action.FINISH)
+        if outcome != OUTCOME_COMPLETED:
             return
         if messagebox.askyesno(
             "完了", f"作業フォルダを開きますか？\n{self.diff_dir}"
@@ -721,78 +840,67 @@ class GitDiffApp(tk.Tk):
             self.open_result()
 
     def _execute_worker(self, diff1, diff2, diff_file):
+        outcome = OUTCOME_COMPLETED
         try:
             # 差分一覧ファイルを作成
-            param = ["git", "diff", "--name-only", diff1, diff2]
-            with open(diff_file, "w", encoding="utf-8") as df:
-                subprocess.run(
-                    param,
-                    cwd=self.repo_path,
-                    text=True,
-                    stdout=df,
-                    check=False,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
+            paths = GitService(self.repo_path).diff_name_only(diff1, diff2)
+            self._write_diff_list(diff_file, paths)
             self.log_queue.put(f"差分ファイル出力: {diff_file}")
 
             # 差分ファイルの行数確認
             lines = self._get_file_lines(diff_file)
             if not self._confirm_get_diff_files(lines):
+                outcome = OUTCOME_ABORTED
+                return
+            if self._should_abort():
+                outcome = OUTCOME_ABORTED
                 return
             # コミット1のコピー
             self.file_copy_from_commit(diff1, diff_file)
             # コミット2のコピー
             self.file_copy_from_commit(diff2, diff_file)
+            if self.cancel_event.is_set():
+                outcome = OUTCOME_ABORTED
         except Exception as e:
-            # エラー時も中断扱いにする
-            self.is_abandoned = True
+            outcome = OUTCOME_ERROR
             self.log_queue.put(f"実行エラー: {e}")
         finally:
             # 中断・エラー・正常終了のいずれの場合も必ず待機状態に戻す
-            self._finish_execution()
+            self._finish_execution(outcome)
 
     def _execute_worker_local(self, diff_file):
         """
         未コミットのローカル差分生成用
         """
+        outcome = OUTCOME_COMPLETED
         try:
             # 差分一覧ファイルを作成
-            param = ["git", "status", "--untracked-files=all", "--porcelain"]
-
-            result = subprocess.run(
-                param,
-                cwd=self.repo_path,
-                text=True,
-                check=False,
-                capture_output=True,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            ).stdout
-            files = []
-            for line in result.splitlines():
-                files.append(line[3:])
-
-            with open(diff_file, "w", encoding="utf-8") as df:
-                for f in files:
-                    df.write(f + "\n")
+            files = GitService(self.repo_path).status_paths()
+            self._write_diff_list(diff_file, files)
 
             self.log_queue.put(f"差分ファイル出力: {diff_file}")
 
             # 差分ファイルの行数確認
             lines = self._get_file_lines(diff_file)
             if not self._confirm_get_diff_files(lines):
+                outcome = OUTCOME_ABORTED
+                return
+            if self._should_abort():
+                outcome = OUTCOME_ABORTED
                 return
 
             # HEADのコピー
             self.file_copy_from_commit("HEAD", diff_file)
             # ローカルのコピー
             self.file_copy_from_local(diff_file)
+            if self.cancel_event.is_set():
+                outcome = OUTCOME_ABORTED
         except Exception as e:
-            # エラー時も中断扱いにする
-            self.is_abandoned = True
+            outcome = OUTCOME_ERROR
             self.log_queue.put(f"実行エラー: {e}")
         finally:
             # 中断・エラー・正常終了のいずれの場合も必ず待機状態に戻す
-            self._finish_execution()
+            self._finish_execution(outcome)
 
     def file_copy_from_local(self, diff_file):
         """
@@ -805,9 +913,8 @@ class GitDiffApp(tk.Tk):
         exclude_path = dbex.get_excluded_paths(self.ws_name)
         exclude_path += const.EXCEPT_PATH
         for path in rel_paths:
-            if self.is_running is False:
+            if self._should_abort():
                 return
-            self.paused.wait()  # 一時停止中はここで待機
             # 除外対象はスキップ
             if any(ex in path for ex in exclude_path):
                 self.log_queue.put(f"{const.LOCAL_CHANGE}: スキップ - :除外対象文字列含む({path})")
@@ -832,17 +939,18 @@ class GitDiffApp(tk.Tk):
         """
         コミット済みの内容からファイルをコピー
         """
+        git = GitService(self.repo_path)
         safe_branch = re.sub(r"[^\w.-]", "-", commit)
         branch_dir = os.path.join(self.diff_dir, safe_branch)
         os.makedirs(branch_dir, exist_ok=True)
 
         with open(diff_file, encoding="utf-8") as f:
             for line in f:
-                if self.is_running is False:
+                if self._should_abort():
                     return
-                self.paused.wait()  # 一時停止中はここで待機
                 rel_path = line.strip()
-                branch_src = f"{commit}:{rel_path}"
+                if not rel_path:
+                    continue
                 dest = os.path.join(branch_dir, rel_path)
 
                 dbex = dbexp.DbExcludedPath()
@@ -854,26 +962,9 @@ class GitDiffApp(tk.Tk):
                     continue
 
                 try:
-                    ret = (
-                        subprocess.run(
-                            ["git", "ls-tree", "--name-only", commit, "--", rel_path],
-                            cwd=self.repo_path,
-                            capture_output=True,
-                            text=True,
-                            creationflags=subprocess.CREATE_NO_WINDOW,
-                        ).stdout
-                        or ""
-                    ).strip()
-
-                    if ret == rel_path:
+                    if git.path_exists_in(commit, rel_path):
                         os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        subprocess.run(
-                            ["git", "show", branch_src],
-                            cwd=self.repo_path,
-                            text=True,
-                            stdout=open(dest, "w"),
-                            creationflags=subprocess.CREATE_NO_WINDOW,
-                        )
+                        git.show_to_file(commit, rel_path, dest)
                         self.log_queue.put(f"{commit}: コピー成功 - {rel_path}")
                     else:
                         self.log_queue.put(
@@ -970,30 +1061,71 @@ class GitDiffApp(tk.Tk):
         tmp = ret.stdout
         return tmp.strip(b"* \n").decode("utf-8")
 
+    def _write_diff_list(self, diff_file, paths):
+        """
+        差分一覧ファイルを書き出す
+
+        改行は LF で固定する。
+        （newline未指定だとWindowsでLFがCRLFに変換され、
+          従来 git の出力をそのままリダイレクトしていた
+          ブランチ/コミット比較の出力と差異が出てしまう）
+
+        Args:
+            diff_file (str): 出力先のフルパス
+            paths (list[str]): リポジトリルートからの相対パスのリスト
+        """
+        with open(diff_file, "w", encoding="utf-8", newline="\n") as df:
+            for path in paths:
+                df.write(path + "\n")
+
     def _get_file_lines(self, file_path):
         """
         gitコマンドで取得した差分ファイルの行数を取得
+
+        差分一覧ファイルはUTF-8で書き出しているため、encodingを明示する。
+        （未指定だとlocale(cp932)で読まれ、日本語パスを含む場合に
+          UnicodeDecodeErrorになる）
         """
-        return sum(1 for line in open(file_path))
+        with open(file_path, encoding="utf-8") as f:
+            return sum(1 for _ in f)
 
     def _confirm_get_diff_files(self, lines):
         """
-        差分ファイルの件数を確認し、処理を続行するか確認
+        差分ファイルの件数を確認し、処理を続行するか確認する
+
+        ワーカースレッドから呼ばれる。
+        tkinterはスレッドセーフではないため、ダイアログの表示はUIスレッドに依頼し、
+        ここでは応答を待つだけにする。
+        （0.3.2 はワーカースレッドから直接 messagebox を呼んでいたため、
+          Tkのモーダル内でブロックして finally に到達せず、
+          画面が全ボタン非活性のまま固着して操作不能になっていた）
 
         Args:
-            lines (int): 差分ファイルの行数 
+            lines (int): 差分ファイルの行数
+
+        Returns:
+            bool: 処理を続行する場合 True
         """
-        limit = dbus.DbUserSettings().get_user_setting(const.US_KEY_DIFF_FILE_NUM) if dbus.DbUserSettings().exists_user_setting_info(const.US_KEY_DIFF_FILE_NUM) else const.DIFF_FILE_NUM_LIMIT
-        if lines >= int(limit):
-            if messagebox.askyesno(
-                "確認", f"{lines}件の差分が見つかりました。処理を続行しますか？"
-            ) is False:
-                # 画面の状態は呼び出し元の終了処理(_finish_execution)で戻す
-                self.is_running = False
-                self.is_abandoned = True
-                return False
+        db = dbus.DbUserSettings()
+        # 既定値は「比較前アラートを表示する差分ファイル数閾値」であるべき。
+        # 0.3.2 はコミット取得数の上限(DIFF_FILE_NUM_LIMIT)を誤って使っていた。
+        limit = (
+            db.get_user_setting(const.US_KEY_DIFF_FILE_NUM)
+            if db.exists_user_setting_info(const.US_KEY_DIFF_FILE_NUM)
+            else const.DIFF_FILE_CONFIRM_LINES
+        )
+        if lines < int(limit):
             return True
-        return True
+
+        request = ConfirmRequest(
+            f"{lines}件の差分が見つかりました。処理を続行しますか？"
+        )
+        self.ui_queue.put(request)
+        # 応答待ち中に中断された場合は待機を打ち切る（固着防止）
+        answered, answer = request.wait(self.cancel_event)
+        if not answered:
+            return False
+        return answer
     
     def _get_remote_repository_name(self):
         """
