@@ -124,7 +124,12 @@ def test_状態管理に登録したウィジェットが実在する():
     cls = _difftool_class()
 
     created = set()
-    for node in ast.walk(_method_source(cls, "_create_widgets")):
+    # create_menus() は _create_widgets() から呼ばれるので同じ扱いにする
+    sources = [
+        _method_source(cls, "_create_widgets"),
+        _method_source(cls, "create_menus"),
+    ]
+    for node in [n for s in sources for n in ast.walk(s)]:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if (
@@ -201,20 +206,47 @@ def test_difftoolはgitをsubprocessで直接呼ばない():
     """
     git 呼び出しは core/git_service.py に集約する。
 
-    Phase 3 で update_branches / update_commits を移行し、
-    未使用だった checkout_and_copy と _get_current_branch を削除した。
-    残る1箇所は Phase 4 で移行するため、
-    現時点の残存数を上限として固定し、新たな直接呼び出しが増えないようにする。
-
-      - _get_remote_repository_name  : git remote          (Phase 4 / #19)
+    Phase 4 で _get_remote_repository_name を移行し、
+    difftool.py からの git 直接呼び出しはなくなった。
+    以降は 0 件を維持する（新規は core/git_service.py に追加する）。
     """
     path = os.path.join(_PROJECT_ROOT, "difftool.py")
     with open(path, encoding="utf-8") as f:
         source = f.read()
     direct_calls = source.count('"git"')
-    assert direct_calls <= 1, (
+    assert direct_calls == 0, (
         f"difftool.py 内の git 直接呼び出しが {direct_calls} 箇所ある。"
         " 新規の git 呼び出しは core/git_service.py に追加すること。"
+    )
+
+
+def test_difftoolはsubprocessをimportしない():
+    """
+    プロセス起動は core/git_service.py に閉じる。
+
+    difftool.py に戻ると、UIスレッドから同期実行する誘惑が生まれる。
+    """
+    path = os.path.join(_PROJECT_ROOT, "difftool.py")
+    with open(path, encoding="utf-8") as f:
+        names = _imported_module_names(f.read())
+    assert "subprocess" not in names, "difftool.py が subprocess を import している"
+
+
+def test_メニュー項目が状態管理に登録されている():
+    """
+    実行中に設定を変更させない（#21）。
+
+    メニュー項目は entryconfig で切り替えるため、
+    MenuEntry で形を揃えて _settings_widgets に載せている。
+    """
+    cls = _difftool_class()
+    register = ast.unparse(_method_source(cls, "_register_state_widgets"))
+    assert "_menu_state_widgets" in register, (
+        "メニュー項目が _settings_widgets に登録されていない"
+    )
+    menus = ast.unparse(_method_source(cls, "create_menus"))
+    assert menus.count("MenuEntry(") >= 3, (
+        f"MenuEntry の登録が {menus.count('MenuEntry(')} 件しかない"
     )
 
 

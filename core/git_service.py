@@ -154,6 +154,16 @@ class GitService:
         stdout = self.run_text(["log"] + list(options))
         return stdout.splitlines()
 
+    def remote_names(self):
+        """
+        登録されているリモート名の一覧を取得する
+
+        Returns:
+            list[str]: リモート名のリスト（登録がなければ空）
+        """
+        stdout = self.run_text(["remote"])
+        return [line.strip() for line in stdout.splitlines() if line.strip()]
+
     # ------------------------------------------------------------------
     # ファイル内容の取り出し
     # ------------------------------------------------------------------

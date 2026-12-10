@@ -2,7 +2,6 @@
 import threading
 import queue
 import os
-import subprocess
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk, scrolledtext
 from datetime import datetime
@@ -28,6 +27,9 @@ from core.job import (
 )
 from core.run_state import Action, RunState
 
+#: リモートが複数ある場合に優先するリモート名
+DEFAULT_REMOTE = "origin"
+
 # ワーカーの死亡を検知してから待機状態に戻すまでの猶予（update_logの呼び出し回数）
 # 終了イベントがui_queueに積まれている途中を誤検知しないための猶予。
 DEAD_WORKER_GRACE_TICKS = 5
@@ -44,6 +46,25 @@ CALLBACK_UNSET_US = "unset_us"
 SELECT_DIFF_BRANCH = 0
 SELECT_DIFF_COMMIT = 1
 SELECT_DIFF_PRECOMMIT = 2
+
+class MenuEntry:
+    """
+    メニュー項目を「config(state=...) を持つウィジェット」として扱う薄いラッパ
+
+    tk.Menu の項目は widget.config ではなく menu.entryconfig で切り替えるため、
+    そのままでは _apply_state の一括処理に載せられない。
+    ここで形を揃えて、活性状態の書き換えを1箇所に保つ。
+    """
+
+    def __init__(self, menu, index, name=""):
+        self.menu = menu
+        self.index = index
+        self.name = name
+
+    def config(self, **kwargs):
+        if "state" in kwargs:
+            self.menu.entryconfig(self.index, state=kwargs["state"])
+
 
 class GitDiffApp(tk.Tk):
     def __init__(self):
@@ -334,7 +355,7 @@ class GitDiffApp(tk.Tk):
             self.branch_radio,
             self.commit_radio,
             self.uncommitted_radio,
-        )
+        ) + tuple(self._menu_state_widgets)
         self._execute_widgets = (self.execute_button,)
         self._log_tool_widgets = (
             self.show_result_button,
@@ -357,17 +378,33 @@ class GitDiffApp(tk.Tk):
         workspace_menu = tk.Menu(self.setting_menu, tearoff=False)
         self.setting_menu.add_cascade(label=const.TITLE_WORKSPACE, menu=workspace_menu)
         # メニュにアクションを追加
+        # 追加直後に位置を控える（ラベル指定だとパターン解釈される恐れがある）
         workspace_menu.add_command(
             label=f"{const.TITLE_SELECT_WORKSPACE}",
             command=self.show_select_workspace_modal,
+        )
+        select_ws_entry = MenuEntry(
+            workspace_menu, workspace_menu.index("end"), const.TITLE_SELECT_WORKSPACE
         )
         workspace_menu.add_command(
             label=f"{const.TITLE_EXCLUDE_SETTING}",
             command=self.show_copy_ignore_list_setting_modal,
         )
+        exclude_entry = MenuEntry(
+            workspace_menu, workspace_menu.index("end"), const.TITLE_EXCLUDE_SETTING
+        )
         self.setting_menu.add_command(
             label=f"{const.TITLE_USER_SETTINGS}",
             command=self.show_user_settings_modal,
+        )
+        user_settings_entry = MenuEntry(
+            self.setting_menu, self.setting_menu.index("end"), const.TITLE_USER_SETTINGS
+        )
+        # 実行中は設定を変更させない（#21）
+        self._menu_state_widgets = (
+            select_ws_entry,
+            exclude_entry,
+            user_settings_entry,
         )
 
     def _apply_state(self, state):
@@ -426,10 +463,27 @@ class GitDiffApp(tk.Tk):
             self.log_queue.put(log_message)
         return True
 
+    def _reject_if_busy(self):
+        """
+        処理中なら知らせて拒否する（UIスレッド専用）
+
+        メニュー項目は _apply_state で非活性になるが、
+        呼び出し経路が増えたときの保険としてここでも確認する。
+
+        Returns:
+            bool: 処理中で拒否した場合 True
+        """
+        if run_state.is_busy(self.state):
+            messagebox.showinfo("情報", "現在処理中です。しばらくお待ちください。")
+            return True
+        return False
+
     def show_select_workspace_modal(self):
         """
         ワークスペース選択モーダルを開く
         """
+        if self._reject_if_busy():
+            return
         x_origin = self.winfo_x() if self.winfo_x() > 0 else const.MAIN_GEO['x']
         y_origin = self.winfo_y() if self.winfo_y() > 0 else const.MAIN_GEO['y']
         xpos = x_origin + const.MAIN_GEO['width'] // 2 - const.WS_GEO['width'] // 2
@@ -440,6 +494,8 @@ class GitDiffApp(tk.Tk):
         """
         コピー対象外パス設定モーダルを開く
         """
+        if self._reject_if_busy():
+            return
         x_origin = self.winfo_x() if self.winfo_x() > 0 else const.MAIN_GEO['x']
         y_origin = self.winfo_y() if self.winfo_y() > 0 else const.MAIN_GEO['y']
         xpos = x_origin + const.MAIN_GEO['width'] // 2 - const.EXC_GEO['width'] // 2
@@ -450,6 +506,8 @@ class GitDiffApp(tk.Tk):
         """
         ユーザー設定モーダルを開く
         """
+        if self._reject_if_busy():
+            return
         x_origin = self.winfo_x() if self.winfo_x() > 0 else const.MAIN_GEO['x']
         y_origin = self.winfo_y() if self.winfo_y() > 0 else const.MAIN_GEO['y']
         xpos = x_origin + const.MAIN_GEO['width'] // 2 - const.US_GEO['width'] // 2
@@ -792,9 +850,15 @@ class GitDiffApp(tk.Tk):
                 diff_file = os.path.join(
                     self.diff_dir, f"diff_{safe_branch1}_{safe_branch2}.txt"
                 )
-                remote = self._get_remote_repository_name()
-                diff1 = remote + "/" + branch1 if self.remote_branch_var1.get() else branch1
-                diff2 = remote + "/" + branch2 if self.remote_branch_var2.get() else branch2
+                use_remote1 = self.remote_branch_var1.get()
+                use_remote2 = self.remote_branch_var2.get()
+                remote = ""
+                if use_remote1 or use_remote2:
+                    remote = self._get_remote_repository_name()
+                    if not remote:
+                        raise ValueError("リモートリポジトリが登録されていません")
+                diff1 = remote + "/" + branch1 if use_remote1 else branch1
+                diff2 = remote + "/" + branch2 if use_remote2 else branch2
             elif diff_ways == SELECT_DIFF_COMMIT:
                 safe_commit1 = commit1[:7].split()
                 safe_commit2 = commit2[:7].split()
@@ -932,17 +996,27 @@ class GitDiffApp(tk.Tk):
     def open_result(self):
         """
         最後の比較結果フォルダを開く
+
+        0.4.1 までは条件の順序が誤っていて、
+        パスが入っていれば存在確認をせずに os.startfile を呼んでいたため、
+        フォルダを消したあとに押すと例外になっていた（#20）。
+        また「まだ比較をしていません」の分岐には到達できなかった。
         """
-        if self.diff_dir != "":
-            os.startfile(self.diff_dir)
-        elif not os.path.isdir(self.diff_dir):
+        if not self.diff_dir:
+            self.log("まだ比較をしていません")
+            messagebox.showerror("エラー", "まだ比較をしていません")
+            return
+        if not os.path.isdir(self.diff_dir):
+            self.log(f"出力ディレクトリが存在しません: {self.diff_dir}")
             messagebox.showerror(
                 "エラー", f"出力ディレクトリが存在しません\npath:{self.diff_dir}"
             )
             return
-        else:
-            self.log("まだ比較をしていません")
-            messagebox.showerror("エラー", "まだ比較をしていません")
+        try:
+            os.startfile(self.diff_dir)
+        except Exception as e:
+            self.log(f"フォルダを開けませんでした: {e}")
+            messagebox.showerror("エラー", str(e))
 
     def clear_log(self):
         """
@@ -973,21 +1047,31 @@ class GitDiffApp(tk.Tk):
 
     def _get_remote_repository_name(self):
         """
-        リモートリポジトリ名を取得
+        リモートブランチ比較で使うリモート名を1つ返す
+
+        0.4.1 までは `git remote` の出力を strip しただけだったため、
+        リモートが複数あると "origin\nupstream" という文字列になり、
+        "origin\nupstream/main" という解決できないリビジョン名を組み立てて
+        比較が失敗していた（#19）。
+        複数ある場合は origin を優先し、なければ先頭のリモートを使う。
+        どれを使ったかはログに残す。
+
+        Returns:
+            str: リモート名。登録がなければ空文字
+
+        Raises:
+            Exception: git の実行に失敗した場合（呼び出し側で処理する）
         """
-        try:
-            result = subprocess.check_output(
-                ["git", "remote"],
-                cwd=self.repo_path,
-                text=True,
-                encoding="utf-8",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            return result.strip()
-        except Exception as e:
-            messagebox.showerror("エラー", str(e))
-            self.log_queue.put(f"リモートリポジトリ名取得エラー: {e}")
+        names = GitService(self.repo_path).remote_names()
+        if not names:
             return ""
+        if len(names) == 1:
+            return names[0]
+        chosen = DEFAULT_REMOTE if DEFAULT_REMOTE in names else names[0]
+        self.log_queue.put(
+            f"リモートが複数あります（{', '.join(names)}）。{chosen} を使用します"
+        )
+        return chosen
 
 if __name__ == "__main__":
     app = GitDiffApp()

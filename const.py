@@ -1,5 +1,5 @@
 APP_NAME = 'ぎっとさぶん (diff and copy tool for git project)'
-VERSION = '0.4.1'
+VERSION = '0.4.2'
  
 
 # 取得する差分コミット数の上限
