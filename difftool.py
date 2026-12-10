@@ -2,12 +2,10 @@
 import threading
 import queue
 import os
-import shutil
 import subprocess
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk, scrolledtext
 from datetime import datetime
-import re
 import db.db_workspaces as dbws
 import db.db_branches as dbbr
 import db.db_commits as dbco
@@ -20,12 +18,15 @@ import const
 from core import run_state
 from core.confirm import ConfirmRequest
 from core.git_service import GitService
+from core.job import (
+    OUTCOME_COMPLETED,
+    OUTCOME_ERROR,
+    DiffCopyJob,
+    FinishedEvent,
+    LogEvent,
+    safe_dir_name,
+)
 from core.run_state import Action, RunState
-
-# 実行結果
-OUTCOME_COMPLETED = "completed"  # 正常終了
-OUTCOME_ABORTED = "aborted"  # 中断
-OUTCOME_ERROR = "error"  # エラー終了
 
 # ワーカーの死亡を検知してから待機状態に戻すまでの猶予（update_logの呼び出し回数）
 # 終了イベントがui_queueに積まれている途中を誤検知しないための猶予。
@@ -500,19 +501,34 @@ class GitDiffApp(tk.Tk):
         while not self.log_queue.empty():
             message = self.log_queue.get()
             self.log(message)
-        # ワーカースレッドから依頼された画面更新をメインスレッドで実行する
+        # ワーカースレッドからの通知をメインスレッドで処理する
         while not self.ui_queue.empty():
             item = self.ui_queue.get()
             try:
-                if isinstance(item, ConfirmRequest):
-                    self._handle_confirm_request(item)
-                else:
-                    item()
+                self._handle_worker_event(item)
             except Exception as e:
                 self.log(f"画面更新エラー: {e}")
         # ワーカーが終了イベントを残さず死んでいないかを監視する
         self._watch_worker()
         self.after(100, self.update_log)
+
+    def _handle_worker_event(self, item):
+        """
+        ワーカースレッドからの通知を1件処理する（UIスレッド専用）
+
+        Args:
+            item: LogEvent / ConfirmRequest / FinishedEvent / 呼び出し可能オブジェクト
+        """
+        if isinstance(item, LogEvent):
+            self.log(item.message)
+        elif isinstance(item, ConfirmRequest):
+            self._handle_confirm_request(item)
+        elif isinstance(item, FinishedEvent):
+            self._after_execution(item.outcome)
+        elif callable(item):
+            item()
+        else:
+            self.log(f"不明な通知を受け取りました: {item!r}")
 
     def _handle_confirm_request(self, request):
         """
@@ -576,93 +592,152 @@ class GitDiffApp(tk.Tk):
             self.output_folder_entry.delete(0, tk.END)
             self.output_folder_entry.insert(0, path)
 
+    def _start_update(self, target, *args):
+        """
+        一覧更新をワーカースレッドで開始する（UIスレッド専用）
+
+        大きなリポジトリではgitの実行に時間がかかり、
+        UIスレッドで同期実行するとウィンドウが固まるため別スレッドにする。
+        実行中は UPDATING 状態になり、実行ボタンとの二重起動を防ぐ。
+
+        Args:
+            target (callable): ワーカー関数
+            *args: ワーカー関数の引数
+
+        Returns:
+            bool: 開始できたかどうか
+        """
+        if run_state.is_busy(self.state):
+            messagebox.showinfo("情報", "現在処理中です。しばらくお待ちください。")
+            return False
+        if not self.repo_path:
+            messagebox.showerror("エラー", "Gitフォルダを選択してください")
+            return False
+        self.cancel_event.clear()
+        self.paused.set()
+        self._dead_worker_ticks = 0
+        # 遷移が拒否されたらワーカーを起こさない（画面の状態と実体をずらさない）
+        if not self._transition(Action.UPDATE):
+            return False
+        self.worker_thread = threading.Thread(target=target, args=args, daemon=True)
+        self.worker_thread.start()
+        return True
+
+    def _finish_update(self):
+        """一覧更新の終了処理（UIスレッド専用）"""
+        self.paused.set()
+        self._transition(Action.FINISH)
+
     def update_branches(self):
         """
         ブランチ情報の更新
         git branchコマンドで取得し、DBに保存する
         """
-        if not self.repo_path:
-            messagebox.showerror("エラー", "Gitフォルダを選択してください")
-            return
+        self._start_update(self._update_branches_worker, self.repo_path, self.ws_name)
+
+    def _update_branches_worker(self, repo_path, ws_name):
+        """ブランチ一覧の取得とDB保存（ワーカースレッド）"""
         try:
-            proc = subprocess.run(
-                ["git", "branch"],
-                cwd=self.repo_path,
-                text=True,
-                encoding="utf-8",
-                capture_output=True,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(proc.stderr.strip() or f"git branch failed (exit {proc.returncode})")
-            result = proc.stdout
-            branches = [
-                line.strip().lstrip("* ").strip() for line in result.splitlines()
-            ]
-            self.branch1_combo["values"] = branches
-            self.branch2_combo["values"] = branches
-            db = dbbr.DbBranch()
-            db.update_branches(self.ws_name, branches)
-            self.log_queue.put("ブランチ一覧を更新しました")
+            branches = GitService(repo_path).list_branches()
+            if self.cancel_event.is_set():
+                self.ui_queue.put(LogEvent("ブランチ一覧の更新を中断しました"))
+                return
+            dbbr.DbBranch().update_branches(ws_name, branches)
+            self.ui_queue.put(lambda: self._set_branch_values(branches))
+            self.ui_queue.put(LogEvent("ブランチ一覧を更新しました"))
         except Exception as e:
-            messagebox.showerror("エラー", str(e))
-            self.log_queue.put(f"ブランチ取得エラー: {e}")
+            self.ui_queue.put(LogEvent(f"ブランチ取得エラー: {e}"))
+            self.ui_queue.put(self._show_error_later(e))
+        finally:
+            # 成功・中断・エラーのいずれでも必ず待機状態に戻す
+            self.ui_queue.put(self._finish_update)
+
+    def _set_branch_values(self, branches):
+        """ブランチコンボボックスの候補を差し替える（UIスレッド専用）"""
+        self.branch1_combo["values"] = branches
+        self.branch2_combo["values"] = branches
 
     def update_commits(self):
         """
         コミット情報の更新
         git logコマンドで取得し、DBに保存する
         """
-        if not self.repo_path:
-            messagebox.showerror("エラー", "Gitフォルダを選択してください")
-            return
+        self._start_update(
+            self._update_commits_worker,
+            self.repo_path,
+            self.ws_name,
+            self._build_commit_log_options(),
+        )
+
+    def _build_commit_log_options(self):
+        """
+        `git log` に渡すオプションを組み立てる
+
+        ユーザー設定を参照するためUIスレッドで実行する。
+        """
+        db = dbus.DbUserSettings()
+        options = []
+        # マージコミット除外設定
+        if db.exists_user_setting_info(const.US_KEY_MERGE_OPTION):
+            merge_option = db.get_user_setting(const.US_KEY_MERGE_OPTION)
+            if int(merge_option) == const.WITHOUT_MERGE_COMMITS:
+                options.append("--no-merges")
+            elif int(merge_option) == const.ONLY_MERGE_COMMITS:
+                options.append("--merges")
+        # 出力フォーマット(%h: ハッシュ, %cd: 日付, %s: サマリ, %an: 作者名)
+        options.append("--pretty=format:%h|||%cd|||%s|||%an")
+        # 日付のフォーマット(YYYY-MM-DD HH:MM:SS)
+        options.append("--date=format:%Y-%m-%d %H:%M:%S")
+        # 取得件数
+        if db.exists_user_setting_info(const.US_KEY_COMMIT_NUM):
+            options.append(f"-n {db.get_user_setting(const.US_KEY_COMMIT_NUM)}")
+        else:
+            options.append(f"-n {const.DIFF_FILE_NUM_LIMIT}")
+        # 全ブランチ
+        options.append("--all")
+        return options
+
+    def _update_commits_worker(self, repo_path, ws_name, options):
+        """コミット一覧の取得とDB保存（ワーカースレッド）"""
         try:
-            command = ["git", "log"]
-            # マージコミット除外設定
-            if dbus.DbUserSettings().exists_user_setting_info(const.US_KEY_MERGE_OPTION):
-                merge_option = dbus.DbUserSettings().get_user_setting(const.US_KEY_MERGE_OPTION)
-                if int(merge_option) == const.WITHOUT_MERGE_COMMITS:
-                    command.append("--no-merges")
-                elif int(merge_option) == const.ONLY_MERGE_COMMITS:
-                    command.append("--merges")     
-            # 出力フォーマット(%h: ハッシュ, %cd: 日付, %s: サマリ, %an: 作者名)
-            foption = f"--pretty=format:%h|||%cd|||%s|||%an"
-            command.append(foption)
-            # 日付のフォーマット(YYYY-MM-DD HH:MM:SS)
-            doption = f"--date=format:%Y-%m-%d %H:%M:%S"
-            command.append(doption)
-            # 取得件数
-            noption = f"-n {dbus.DbUserSettings().get_user_setting(const.US_KEY_COMMIT_NUM)}" if dbus.DbUserSettings().exists_user_setting_info(const.US_KEY_COMMIT_NUM) else f"-n {const.DIFF_FILE_NUM_LIMIT}"
-            command.append(noption)
-            # 全ブランチ
-            boption = f"--all"
-            command.append(boption)
-
-            # encodingオプションをつけないとエラーになる（cp932）
-            result = subprocess.check_output(
-                command,
-                cwd=self.repo_path,
-                text=True,
-                encoding="utf-8",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            commit_lines = [line for line in result.splitlines()]
-            commits = []
-            for commit in commit_lines:
-                commits.append(commit.split("|||"))
-
-            if commits:
-                db = dbco.DbCommit()
-                db.update_commit_logs(self.ws_name, commits)
-                result = db.get_commits(self.ws_name)
-                self.commit1_combo["values"] = result
-                self.commit2_combo["values"] = result
-                self.log_queue.put("コミット一覧を更新しました")
-            else:
-                self.log_queue.put("条件に合うコミットが存在しませんでした。ユーザ設定を確認してください。")
+            commit_lines = GitService(repo_path).commit_log(options)
+            if self.cancel_event.is_set():
+                self.ui_queue.put(LogEvent("コミット一覧の更新を中断しました"))
+                return
+            commits = [line.split("|||") for line in commit_lines]
+            if not commits:
+                self.ui_queue.put(
+                    LogEvent(
+                        "条件に合うコミットが存在しませんでした。ユーザ設定を確認してください。"
+                    )
+                )
+                return
+            db = dbco.DbCommit()
+            db.update_commit_logs(ws_name, commits)
+            stored = db.get_commits(ws_name)
+            self.ui_queue.put(lambda: self._set_commit_values(stored))
+            self.ui_queue.put(LogEvent("コミット一覧を更新しました"))
         except Exception as e:
-            messagebox.showerror("エラー", str(e))
-            self.log_queue.put(f"コミットログ取得エラー: {e}")
+            self.ui_queue.put(LogEvent(f"コミットログ取得エラー: {e}"))
+            self.ui_queue.put(self._show_error_later(e))
+        finally:
+            # 成功・中断・エラーのいずれでも必ず待機状態に戻す
+            self.ui_queue.put(self._finish_update)
+
+    def _set_commit_values(self, commits):
+        """コミットコンボボックスの候補を差し替える（UIスレッド専用）"""
+        self.commit1_combo["values"] = commits
+        self.commit2_combo["values"] = commits
+
+    def _show_error_later(self, error):
+        """
+        エラーダイアログをUIスレッドで表示するための呼び出し可能オブジェクトを返す
+
+        ワーカースレッドから messagebox を直接呼ぶと画面が固着するため、
+        ui_queue 経由でUIスレッドに表示を依頼する。
+        """
+        message = str(error)
+        return lambda: messagebox.showerror("エラー", message)
 
     def get_commits(self):
         db = dbco.DbCommit()
@@ -712,8 +787,8 @@ class GitDiffApp(tk.Tk):
             os.makedirs(self.diff_dir, exist_ok=True)
 
             if diff_ways == SELECT_DIFF_BRANCH:
-                safe_branch1 = re.sub(r"[^\w.-]", "-", branch1)
-                safe_branch2 = re.sub(r"[^\w.-]", "-", branch2)
+                safe_branch1 = safe_dir_name(branch1)
+                safe_branch2 = safe_dir_name(branch2)
                 diff_file = os.path.join(
                     self.diff_dir, f"diff_{safe_branch1}_{safe_branch2}.txt"
                 )
@@ -730,16 +805,16 @@ class GitDiffApp(tk.Tk):
                 diff_file = os.path.join(self.diff_dir, f"diff_local_changed.txt")
 
 
-            # 重い処理は別スレッドで実行
+            # 重い処理は別スレッドで実行する。
+            # ジョブ側はUIに触らず、通知をui_queueに積むだけ。
+            job = self._build_job(diff_file)
             if diff_ways != SELECT_DIFF_PRECOMMIT:
                 self.worker_thread = threading.Thread(
-                    target=self._execute_worker,
-                    args=(diff1, diff2, diff_file),
-                    daemon=True,
+                    target=job.run_revisions, args=(diff1, diff2), daemon=True
                 )
             else:
                 self.worker_thread = threading.Thread(
-                    target=self._execute_worker_local, args=(diff_file,), daemon=True
+                    target=job.run_local, daemon=True
                 )
             self.worker_thread.start()
         except Exception as e:
@@ -747,8 +822,8 @@ class GitDiffApp(tk.Tk):
             self.worker_thread = None
             self.paused.set()  # 一時停止解除
             self._transition(Action.FINISH)
+            self.log(f"実行エラー: {e}")
             messagebox.showerror("エラー", str(e))
-            self.log_queue.put(f"実行エラー: {e}")
 
     def toggle_pause(self):
         """
@@ -789,48 +864,26 @@ class GitDiffApp(tk.Tk):
             self.cancel_event.set()
             self.paused.set()  # 一時停止解除（待機中のワーカーを解放する）
 
-    def _should_abort(self):
-        """
-        中断要求を確認し、一時停止中なら解除されるまで待つ（ワーカースレッド用）
-
-        Returns:
-            bool: 中断すべきなら True
-        """
-        if self.cancel_event.is_set():
-            return True
-        # 中断時はstop()がpausedをセットするため、ここで固まることはない
-        self.paused.wait()
-        return self.cancel_event.is_set()
-
-    def _finish_execution(self, outcome):
-        """
-        実行終了時の共通処理
-        中断・エラー・正常終了のいずれの場合も必ずここを通す
-        ワーカースレッドから呼ばれるため、画面の更新はメインスレッドに依頼する
-
-        Args:
-            outcome (str): OUTCOME_COMPLETED / OUTCOME_ABORTED / OUTCOME_ERROR
-        """
-        self.paused.set()  # 一時停止の状態を残さない
-        if outcome == OUTCOME_COMPLETED:
-            self.log_queue.put("完了しました")
-            self.log_queue.put(self.diff_dir)
-        elif outcome == OUTCOME_ERROR:
-            self.log_queue.put("エラーが発生したため処理を終了しました")
-        else:
-            self.log_queue.put("処理が中断されました")
-        # tkinterはスレッドセーフではないため、画面の更新はメインスレッドに依頼する
-        self.ui_queue.put(lambda: self._after_execution(outcome))
-
     def _after_execution(self, outcome):
         """
-        実行終了後の画面更新（メインスレッドで実行する）
+        実行終了後の処理（UIスレッドで実行する）
+
+        中断・エラー・正常終了のいずれの場合も必ずここを通す。
 
         Args:
             outcome (str): OUTCOME_COMPLETED / OUTCOME_ABORTED / OUTCOME_ERROR
         """
+        if outcome == OUTCOME_COMPLETED:
+            self.log("完了しました")
+            self.log(self.diff_dir)
+        elif outcome == OUTCOME_ERROR:
+            self.log("エラーが発生したため処理を終了しました")
+        else:
+            self.log("処理が中断されました")
+
         # ダイアログの前に待機状態へ戻す。
         # 後に置くと、ダイアログで例外が出たときに画面が固着する。
+        self.paused.set()  # 一時停止の状態を残さない
         self._transition(Action.FINISH)
         if outcome != OUTCOME_COMPLETED:
             return
@@ -839,172 +892,42 @@ class GitDiffApp(tk.Tk):
         ):
             self.open_result()
 
-    def _execute_worker(self, diff1, diff2, diff_file):
-        outcome = OUTCOME_COMPLETED
-        try:
-            # 差分一覧ファイルを作成
-            paths = GitService(self.repo_path).diff_name_only(diff1, diff2)
-            self._write_diff_list(diff_file, paths)
-            self.log_queue.put(f"差分ファイル出力: {diff_file}")
-
-            # 差分ファイルの行数確認
-            lines = self._get_file_lines(diff_file)
-            if not self._confirm_get_diff_files(lines):
-                outcome = OUTCOME_ABORTED
-                return
-            if self._should_abort():
-                outcome = OUTCOME_ABORTED
-                return
-            # コミット1のコピー
-            self.file_copy_from_commit(diff1, diff_file)
-            # コミット2のコピー
-            self.file_copy_from_commit(diff2, diff_file)
-            if self.cancel_event.is_set():
-                outcome = OUTCOME_ABORTED
-        except Exception as e:
-            outcome = OUTCOME_ERROR
-            self.log_queue.put(f"実行エラー: {e}")
-        finally:
-            # 中断・エラー・正常終了のいずれの場合も必ず待機状態に戻す
-            self._finish_execution(outcome)
-
-    def _execute_worker_local(self, diff_file):
+    def _build_job(self, diff_file):
         """
-        未コミットのローカル差分生成用
+        差分コピー処理（DiffCopyJob）を組み立てる
+
+        除外パスと確認閾値はDBから読むため、UIスレッドでここで解決して渡す。
+        （0.4.0 まではコピー処理がファイル1件ごとにDBへ問い合わせていた）
+
+        Args:
+            diff_file (str): 差分一覧ファイルのフルパス
+
+        Returns:
+            DiffCopyJob: ワーカースレッドで実行するジョブ
         """
-        outcome = OUTCOME_COMPLETED
-        try:
-            # 差分一覧ファイルを作成
-            files = GitService(self.repo_path).status_paths()
-            self._write_diff_list(diff_file, files)
+        exclude_paths = list(dbexp.DbExcludedPath().get_excluded_paths(self.ws_name))
+        exclude_paths += list(const.EXCEPT_PATH)
 
-            self.log_queue.put(f"差分ファイル出力: {diff_file}")
-
-            # 差分ファイルの行数確認
-            lines = self._get_file_lines(diff_file)
-            if not self._confirm_get_diff_files(lines):
-                outcome = OUTCOME_ABORTED
-                return
-            if self._should_abort():
-                outcome = OUTCOME_ABORTED
-                return
-
-            # HEADのコピー
-            self.file_copy_from_commit("HEAD", diff_file)
-            # ローカルのコピー
-            self.file_copy_from_local(diff_file)
-            if self.cancel_event.is_set():
-                outcome = OUTCOME_ABORTED
-        except Exception as e:
-            outcome = OUTCOME_ERROR
-            self.log_queue.put(f"実行エラー: {e}")
-        finally:
-            # 中断・エラー・正常終了のいずれの場合も必ず待機状態に戻す
-            self._finish_execution(outcome)
-
-    def file_copy_from_local(self, diff_file):
-        """
-        ローカルのファイルをそのままコピーする
-        未コミットの変更をコピーするため
-        """
-        with open(diff_file, encoding="utf-8") as f:
-            rel_paths = [line.strip() for line in f if line.strip()]
-        dbex = dbexp.DbExcludedPath()
-        exclude_path = dbex.get_excluded_paths(self.ws_name)
-        exclude_path += const.EXCEPT_PATH
-        for path in rel_paths:
-            if self._should_abort():
-                return
-            # 除外対象はスキップ
-            if any(ex in path for ex in exclude_path):
-                self.log_queue.put(f"{const.LOCAL_CHANGE}: スキップ - :除外対象文字列含む({path})")
-                continue
-            from_path = os.path.join(self.repo_path, path)
-            target_file = os.path.join(self.diff_dir, const.LOCAL_CHANGE, path)
-            os.makedirs(os.path.dirname(target_file), exist_ok=True)
-            try:
-                if os.path.exists(from_path):
-                    shutil.copy2(from_path, target_file)
-                    self.log_queue.put(
-                        f"{const.LOCAL_CHANGE}: コピー成功 - {from_path}"
-                    )
-                else:
-                    self.log_queue.put(
-                        f"{const.LOCAL_CHANGE}: スキップ - {from_path} (存在しません)"
-                    )
-            except Exception as e:
-                self.log_queue.put(f"スキップ - エラー：{e}({from_path})")
-
-    def file_copy_from_commit(self, commit, diff_file):
-        """
-        コミット済みの内容からファイルをコピー
-        """
-        git = GitService(self.repo_path)
-        safe_branch = re.sub(r"[^\w.-]", "-", commit)
-        branch_dir = os.path.join(self.diff_dir, safe_branch)
-        os.makedirs(branch_dir, exist_ok=True)
-
-        with open(diff_file, encoding="utf-8") as f:
-            for line in f:
-                if self._should_abort():
-                    return
-                rel_path = line.strip()
-                if not rel_path:
-                    continue
-                dest = os.path.join(branch_dir, rel_path)
-
-                dbex = dbexp.DbExcludedPath()
-                exclude_path = dbex.get_excluded_paths(self.ws_name)
-                exclude_path += const.EXCEPT_PATH
-                # 除外対象はスキップ
-                if any(ex in rel_path for ex in exclude_path):
-                    self.log_queue.put(f"{commit}: スキップ - :除外対象文字列含む({rel_path})")
-                    continue
-
-                try:
-                    if git.path_exists_in(commit, rel_path):
-                        os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        git.show_to_file(commit, rel_path, dest)
-                        self.log_queue.put(f"{commit}: コピー成功 - {rel_path}")
-                    else:
-                        self.log_queue.put(
-                            f"{commit}: スキップ - {rel_path} (存在しません)"
-                        )
-                except Exception as e:
-                    self.log_queue.put(f"{commit}: コピー失敗 - {rel_path} ({e})")
-
-    def checkout_and_copy(self, branch, diff_file):
-        """
-        ブランチを切り替えて差分ファイル記載のファイルをコピー
-        deprecated : 現在はfile_copy_from_commitを使用
-        しているため使用していない
-        """
-        safe_branch = re.sub(r"[^\w.-]", "-", branch)
-        branch_dir = os.path.join(self.diff_dir, safe_branch)
-        os.makedirs(branch_dir, exist_ok=True)
-
-        subprocess.run(
-            ["git", "switch", branch],
-            cwd=self.repo_path,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+        db = dbus.DbUserSettings()
+        # 既定値は「比較前アラートを表示する差分ファイル数閾値」。
+        # 0.3.2 はコミット取得数の上限(DIFF_FILE_NUM_LIMIT)を誤って使っていた。
+        limit = (
+            db.get_user_setting(const.US_KEY_DIFF_FILE_NUM)
+            if db.exists_user_setting_info(const.US_KEY_DIFF_FILE_NUM)
+            else const.DIFF_FILE_CONFIRM_LINES
         )
 
-        with open(diff_file, encoding="utf-8") as f:
-            for line in f:
-                rel_path = line.strip()
-                src = os.path.join(self.repo_path, rel_path)
-                dest = os.path.join(branch_dir, rel_path)
-                try:
-                    if os.path.exists(src):
-                        os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        shutil.copy2(src, dest)
-                        self.log_queue.put(f"{branch}: コピー成功 - {rel_path}")
-                    else:
-                        self.log_queue.put(
-                            f"{branch}: スキップ - {rel_path} (存在しません)"
-                        )
-                except Exception as e:
-                    self.log_queue.put(f"{branch}: コピー失敗 - {rel_path} ({e})")
+        return DiffCopyJob(
+            repo_path=self.repo_path,
+            diff_dir=self.diff_dir,
+            diff_file=diff_file,
+            out_queue=self.ui_queue,
+            cancel_event=self.cancel_event,
+            pause_event=self.paused,
+            exclude_paths=exclude_paths,
+            confirm_limit=int(limit),
+            local_dir_name=const.LOCAL_CHANGE,
+        )
 
     def open_result(self):
         """
@@ -1048,85 +971,6 @@ class GitDiffApp(tk.Tk):
             f.write(self.log_text.get("1.0", tk.END))
         self.log_queue.put(f"ログ出力: {log_file}")
 
-    def _get_current_branch(self):
-        """
-        現在のブランチを取得
-        """
-        ret = subprocess.run(
-            ["git", "branch", "--contains"],
-            cwd=self.repo_path,
-            capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        tmp = ret.stdout
-        return tmp.strip(b"* \n").decode("utf-8")
-
-    def _write_diff_list(self, diff_file, paths):
-        """
-        差分一覧ファイルを書き出す
-
-        改行は LF で固定する。
-        （newline未指定だとWindowsでLFがCRLFに変換され、
-          従来 git の出力をそのままリダイレクトしていた
-          ブランチ/コミット比較の出力と差異が出てしまう）
-
-        Args:
-            diff_file (str): 出力先のフルパス
-            paths (list[str]): リポジトリルートからの相対パスのリスト
-        """
-        with open(diff_file, "w", encoding="utf-8", newline="\n") as df:
-            for path in paths:
-                df.write(path + "\n")
-
-    def _get_file_lines(self, file_path):
-        """
-        gitコマンドで取得した差分ファイルの行数を取得
-
-        差分一覧ファイルはUTF-8で書き出しているため、encodingを明示する。
-        （未指定だとlocale(cp932)で読まれ、日本語パスを含む場合に
-          UnicodeDecodeErrorになる）
-        """
-        with open(file_path, encoding="utf-8") as f:
-            return sum(1 for _ in f)
-
-    def _confirm_get_diff_files(self, lines):
-        """
-        差分ファイルの件数を確認し、処理を続行するか確認する
-
-        ワーカースレッドから呼ばれる。
-        tkinterはスレッドセーフではないため、ダイアログの表示はUIスレッドに依頼し、
-        ここでは応答を待つだけにする。
-        （0.3.2 はワーカースレッドから直接 messagebox を呼んでいたため、
-          Tkのモーダル内でブロックして finally に到達せず、
-          画面が全ボタン非活性のまま固着して操作不能になっていた）
-
-        Args:
-            lines (int): 差分ファイルの行数
-
-        Returns:
-            bool: 処理を続行する場合 True
-        """
-        db = dbus.DbUserSettings()
-        # 既定値は「比較前アラートを表示する差分ファイル数閾値」であるべき。
-        # 0.3.2 はコミット取得数の上限(DIFF_FILE_NUM_LIMIT)を誤って使っていた。
-        limit = (
-            db.get_user_setting(const.US_KEY_DIFF_FILE_NUM)
-            if db.exists_user_setting_info(const.US_KEY_DIFF_FILE_NUM)
-            else const.DIFF_FILE_CONFIRM_LINES
-        )
-        if lines < int(limit):
-            return True
-
-        request = ConfirmRequest(
-            f"{lines}件の差分が見つかりました。処理を続行しますか？"
-        )
-        self.ui_queue.put(request)
-        # 応答待ち中に中断された場合は待機を打ち切る（固着防止）
-        answered, answer = request.wait(self.cancel_event)
-        if not answered:
-            return False
-        return answer
-    
     def _get_remote_repository_name(self):
         """
         リモートリポジトリ名を取得

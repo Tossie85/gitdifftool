@@ -31,6 +31,14 @@ def _core_modules():
     )
 
 
+def _find_class(tree, name):
+    """構文木からクラス定義を取り出す"""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == name:
+            return node
+    raise AssertionError(f"クラスが見つからない: {name}")
+
+
 def _imported_module_names(source):
     """ソース中の import 対象モジュール名をすべて列挙する"""
     names = []
@@ -193,21 +201,95 @@ def test_difftoolはgitをsubprocessで直接呼ばない():
     """
     git 呼び出しは core/git_service.py に集約する。
 
-    Phase 1 で移行したのは差分抽出とコピー処理のみ。
-    以下の5箇所は Phase 3 / Phase 4 で移行するため、
+    Phase 3 で update_branches / update_commits を移行し、
+    未使用だった checkout_and_copy と _get_current_branch を削除した。
+    残る1箇所は Phase 4 で移行するため、
     現時点の残存数を上限として固定し、新たな直接呼び出しが増えないようにする。
 
-      - update_branches              : git branch          (Phase 3)
-      - update_commits               : git log             (Phase 3)
-      - checkout_and_copy            : git switch          (Phase 3 で削除予定)
-      - _get_current_branch          : git branch --contains (Phase 3)
-      - _get_remote_repository_name  : git remote          (Phase 4)
+      - _get_remote_repository_name  : git remote          (Phase 4 / #19)
     """
     path = os.path.join(_PROJECT_ROOT, "difftool.py")
     with open(path, encoding="utf-8") as f:
         source = f.read()
     direct_calls = source.count('"git"')
-    assert direct_calls <= 5, (
+    assert direct_calls <= 1, (
         f"difftool.py 内の git 直接呼び出しが {direct_calls} 箇所ある。"
         " 新規の git 呼び出しは core/git_service.py に追加すること。"
     )
+
+
+def test_コピー処理がUI側に残っていない():
+    """
+    差分抽出とコピーの本体は core/job.py が持つ（#16）。
+
+    difftool.py 側に戻すと、画面なしでは検証できない状態に逆戻りする。
+    """
+    path = os.path.join(_PROJECT_ROOT, "difftool.py")
+    with open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    app = _find_class(tree, "GitDiffApp")
+    names = {n.name for n in app.body if isinstance(n, ast.FunctionDef)}
+    moved = {
+        "file_copy_from_commit",
+        "file_copy_from_local",
+        "checkout_and_copy",
+        "_execute_worker",
+        "_execute_worker_local",
+        "_write_diff_list",
+        "_get_file_lines",
+        "_should_abort",
+        "_confirm_get_diff_files",
+    }
+    remaining = sorted(names & moved)
+    assert not remaining, (
+        f"core/job.py へ移したはずの処理が difftool.py に残っている: {remaining}"
+    )
+
+
+def test_coreはconstとUIの定数をimportしない():
+    """
+    core/ はアプリ設定に依存しない。
+
+    除外パスや閾値は呼び出し側が解決して渡す。
+    （core が const を読み始めると、設定の出所が二重になる）
+    """
+    for path in _core_modules():
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "const", f"{path} が const を import している"
+            elif isinstance(node, ast.ImportFrom):
+                assert node.module != "const", f"{path} が const を import している"
+
+
+def test_ワーカースレッドはウィジェットに直接触らない():
+    """
+    ワーカー関数は ui_queue に積むだけで、ウィジェットを更新しない。
+
+    tkinter はスレッドセーフではないため、
+    ワーカーから直接触ると画面が固着したり異常終了する。
+    """
+    path = os.path.join(_PROJECT_ROOT, "difftool.py")
+    with open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    app = _find_class(tree, "GitDiffApp")
+    workers = [
+        n
+        for n in app.body
+        if isinstance(n, ast.FunctionDef) and n.name.endswith("_worker")
+    ]
+    assert workers, "ワーカー関数が見つからない"
+    for worker in workers:
+        for node in ast.walk(worker):
+            # self.xxx_combo[...] = ... / self.xxx.config(...) を禁止する
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr == "config":
+                    raise AssertionError(
+                        f"{worker.name} がウィジェットを直接更新している"
+                    )
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+                raise AssertionError(
+                    f"{worker.name} がコンボボックスの候補を直接書き換えている"
+                )

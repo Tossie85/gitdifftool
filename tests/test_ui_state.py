@@ -180,55 +180,6 @@ class TestPauseResumeStop:
         assert app.cancel_event.is_set() is False
 
 
-class TestShouldAbort:
-    def test_通常は中断しない(self):
-        app = make_app()
-        assert GitDiffApp._should_abort(app) is False
-
-    def test_中断要求があれば中断する(self):
-        app = make_app()
-        app.cancel_event.set()
-        assert GitDiffApp._should_abort(app) is True
-
-    def test_一時停止中は解除まで待つ(self):
-        app = make_app()
-        app.paused.clear()
-        result = {}
-
-        def worker():
-            result["value"] = GitDiffApp._should_abort(app)
-
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
-        time.sleep(0.1)
-        assert thread.is_alive(), "一時停止中に待機していない"
-
-        app.paused.set()
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-        assert result["value"] is False
-
-    def test_一時停止中の中断で解放され中断と判定される(self):
-        app = make_app()
-        app.paused.clear()
-        result = {}
-
-        def worker():
-            result["value"] = GitDiffApp._should_abort(app)
-
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
-        time.sleep(0.1)
-
-        # stop() と同じ順序で中断する
-        app.cancel_event.set()
-        app.paused.set()
-
-        thread.join(timeout=5)
-        assert not thread.is_alive(), "一時停止中の中断でワーカーが解放されていない"
-        assert result["value"] is True
-
-
 class TestWatchWorker:
     """ワーカーが終了処理を残さず死んだ場合の保険"""
 
@@ -303,118 +254,6 @@ class TestWatchWorker:
         app.worker_thread.join(timeout=5)
 
 
-class FakeUserSettings:
-    def __init__(self, stored=None):
-        self.stored = stored or {}
-
-    def exists_user_setting_info(self, key):
-        return key in self.stored
-
-    def get_user_setting(self, key):
-        return self.stored.get(key, "")
-
-
-@pytest.fixture
-def stub_settings(monkeypatch):
-    """difftool.dbus を差し替えて実DBに触らないようにする"""
-
-    def install(stored=None):
-        fake_module = types.SimpleNamespace(
-            DbUserSettings=lambda: FakeUserSettings(stored)
-        )
-        monkeypatch.setattr(difftool, "dbus", fake_module)
-
-    return install
-
-
-class TestConfirmGetDiffFiles:
-    """確認ダイアログの要求/応答チャネル（0.3.2 の固着バグの修正）"""
-
-    def test_閾値未満なら確認せず続行する(self, stub_settings):
-        stub_settings()
-        app = make_app()
-        assert GitDiffApp._confirm_get_diff_files(app, 1) is True
-        assert app.ui_queue.empty(), "確認要求を出すべきではない"
-
-    def test_既定の閾値は比較前アラートの定数を使う(self, stub_settings):
-        """
-        0.3.2 はコミット取得数の上限(DIFF_FILE_NUM_LIMIT=50)を
-        誤って使っていた。正しくは DIFF_FILE_CONFIRM_LINES(20)。
-        """
-        stub_settings()
-        limit = difftool.const.DIFF_FILE_CONFIRM_LINES
-        assert limit != difftool.const.DIFF_FILE_NUM_LIMIT
-
-        app = make_app()
-        assert GitDiffApp._confirm_get_diff_files(app, limit - 1) is True
-        assert app.ui_queue.empty()
-
-        app = make_app()
-        app.cancel_event.set()  # 待たずに抜ける
-        GitDiffApp._confirm_get_diff_files(app, limit)
-        assert not app.ui_queue.empty(), "閾値に達したら確認要求を出すべき"
-
-    def test_ユーザー設定の閾値が優先される(self, stub_settings):
-        stub_settings({difftool.const.US_KEY_DIFF_FILE_NUM: "100"})
-        app = make_app()
-        assert GitDiffApp._confirm_get_diff_files(app, 99) is True
-        assert app.ui_queue.empty()
-
-    @pytest.mark.parametrize("answer, expected", [(True, True), (False, False)])
-    def test_UIスレッドの応答が返る(self, stub_settings, monkeypatch, answer, expected):
-        stub_settings()
-        app = make_app()
-        result = {}
-
-        def worker():
-            result["value"] = GitDiffApp._confirm_get_diff_files(app, 999)
-
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
-
-        # UIスレッド役: キューから要求を取り出して応答する
-        monkeypatch.setattr(
-            difftool,
-            "messagebox",
-            types.SimpleNamespace(askyesno=lambda *a, **k: answer),
-        )
-        request = app.ui_queue.get(timeout=5)
-        GitDiffApp._handle_confirm_request(app, request)
-
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-        assert result["value"] is expected
-
-    def test_応答せず中断してもデッドロックしない(self, stub_settings):
-        """
-        0.3.2 ではここでワーカーが Tk のモーダル内に捕まり、
-        finally に到達せず画面が固着して操作不能になっていた。
-        """
-        stub_settings()
-        app = make_app()
-        result = {}
-
-        def worker():
-            result["value"] = GitDiffApp._confirm_get_diff_files(app, 999)
-
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
-        app.ui_queue.get(timeout=5)  # 要求だけ受け取り、応答しない
-
-        app.cancel_event.set()
-        thread.join(timeout=5)
-        assert not thread.is_alive(), "中断してもワーカーが解放されていない"
-        assert result["value"] is False
-
-    def test_確認要求のメッセージに件数が含まれる(self, stub_settings):
-        stub_settings()
-        app = make_app()
-        app.cancel_event.set()
-        GitDiffApp._confirm_get_diff_files(app, 777)
-        request = app.ui_queue.get(timeout=5)
-        assert "777" in request.message
-
-
 class TestHandleConfirmRequest:
     def test_応答がワーカーに伝わる(self, monkeypatch):
         app = make_app()
@@ -447,3 +286,171 @@ class TestHandleConfirmRequest:
 
         assert request.is_answered() is True, "例外時にワーカーが解放されていない"
         assert request.wait(timeout=1) == (True, False)
+
+
+class TestHandleWorkerEvent:
+    """
+    T-UI-06: ワーカーからの通知の振り分け
+
+    ジョブはUIに触らず通知を積むだけなので、
+    ここで取りこぼすと画面が更新されない／戻らなくなる。
+    """
+
+    def test_ログ通知がログに流れる(self):
+        app = make_app()
+        GitDiffApp._handle_worker_event(app, difftool.LogEvent("やあ"))
+        assert drain(app.log_queue) == ["やあ"]
+
+    def test_終了通知で待機状態に戻る(self, monkeypatch):
+        monkeypatch.setattr(
+            difftool,
+            "messagebox",
+            types.SimpleNamespace(askyesno=lambda *a, **k: False),
+        )
+        app = make_app()
+        app.state = RunState.RUNNING
+        GitDiffApp._handle_worker_event(
+            app, difftool.FinishedEvent(difftool.OUTCOME_COMPLETED)
+        )
+        assert app.state is RunState.IDLE
+
+    def test_確認要求がダイアログに渡る(self, monkeypatch):
+        monkeypatch.setattr(
+            difftool,
+            "messagebox",
+            types.SimpleNamespace(askyesno=lambda *a, **k: True),
+        )
+        app = make_app()
+        request = difftool.ConfirmRequest("続行しますか？")
+        GitDiffApp._handle_worker_event(app, request)
+        assert request.wait(timeout=1) == (True, True)
+
+    def test_呼び出し可能オブジェクトはそのまま実行される(self):
+        app = make_app()
+        called = []
+        GitDiffApp._handle_worker_event(app, lambda: called.append(True))
+        assert called == [True]
+
+    def test_未知の通知はログに残して落ちない(self):
+        app = make_app()
+        GitDiffApp._handle_worker_event(app, 12345)
+        assert any("不明な通知" in m for m in drain(app.log_queue))
+
+
+class TestAfterExecution:
+    """T-UI-07: 実行終了後のUI処理"""
+
+    def _silence(self, monkeypatch, answer=False):
+        calls = []
+        monkeypatch.setattr(
+            difftool,
+            "messagebox",
+            types.SimpleNamespace(
+                askyesno=lambda *a, **k: (calls.append(a), answer)[1]
+            ),
+        )
+        return calls
+
+    @pytest.mark.parametrize(
+        "outcome,expected",
+        [
+            (difftool.OUTCOME_COMPLETED, "完了しました"),
+            (difftool.OUTCOME_ERROR, "エラーが発生したため処理を終了しました"),
+            ("aborted", "処理が中断されました"),
+        ],
+    )
+    def test_結果に応じたログが出る(self, monkeypatch, outcome, expected):
+        self._silence(monkeypatch)
+        app = make_app()
+        app.state = RunState.RUNNING
+        GitDiffApp._after_execution(app, outcome)
+        assert expected in drain(app.log_queue)
+
+    @pytest.mark.parametrize(
+        "outcome", [difftool.OUTCOME_COMPLETED, difftool.OUTCOME_ERROR, "aborted"]
+    )
+    def test_どの結果でも待機状態に戻り一時停止も解除される(
+        self, monkeypatch, outcome
+    ):
+        self._silence(monkeypatch)
+        app = make_app()
+        app.state = RunState.PAUSED
+        app.paused.clear()
+        GitDiffApp._after_execution(app, outcome)
+        assert app.state is RunState.IDLE
+        assert app.paused.is_set(), "一時停止の状態が残っている"
+
+    def test_正常終了以外では完了ダイアログを出さない(self, monkeypatch):
+        calls = self._silence(monkeypatch)
+        app = make_app()
+        app.state = RunState.RUNNING
+        GitDiffApp._after_execution(app, difftool.OUTCOME_ERROR)
+        assert calls == []
+
+    def test_ダイアログが例外でも待機状態に戻っている(self, monkeypatch):
+        def boom(*args, **kwargs):
+            raise RuntimeError("ダイアログ表示失敗")
+
+        monkeypatch.setattr(
+            difftool, "messagebox", types.SimpleNamespace(askyesno=boom)
+        )
+        app = make_app()
+        app.state = RunState.RUNNING
+        with pytest.raises(RuntimeError):
+            GitDiffApp._after_execution(app, difftool.OUTCOME_COMPLETED)
+        assert app.state is RunState.IDLE, "ダイアログの例外で画面が固着する"
+
+
+class TestBuildJob:
+    """
+    T-UI-08: ジョブの組み立て
+
+    除外パスと閾値はUIスレッドでDBから1回だけ読む。
+    （0.4.0 まではコピー処理がファイル1件ごとにDBへ問い合わせていた）
+    """
+
+    def test_除外パスはDBの値と既定値を合わせたものになる(self, stub_db):
+        created = stub_db(excluded=["node_modules", "dist"])
+        app = make_app()
+        app.repo_path = "repo"
+        app.diff_dir = "out"
+        app.ws_name = "ws"
+        job = GitDiffApp._build_job(app, "out/diff.txt")
+
+        assert "node_modules" in job.exclude_paths
+        assert "dist" in job.exclude_paths
+        for default in difftool.const.EXCEPT_PATH:
+            assert default in job.exclude_paths
+        assert created["excluded"].call_count == 1, "DBを複数回読んでいる"
+
+    def test_DBの除外パスを壊さない(self, stub_db):
+        """取得結果に既定値を追記してDB側のリストを汚さないこと"""
+        created = stub_db(excluded=["keep"])
+        app = make_app()
+        app.repo_path, app.diff_dir, app.ws_name = "repo", "out", "ws"
+        GitDiffApp._build_job(app, "out/diff.txt")
+        assert created["excluded"].paths == ["keep"]
+
+    def test_閾値はユーザー設定が優先される(self, stub_db):
+        stub_db(settings={difftool.const.US_KEY_DIFF_FILE_NUM: "7"})
+        app = make_app()
+        app.repo_path, app.diff_dir, app.ws_name = "repo", "out", "ws"
+        job = GitDiffApp._build_job(app, "out/diff.txt")
+        assert job.confirm_limit == 7
+
+    def test_ユーザー設定がなければ比較前アラートの既定値を使う(self, stub_db):
+        stub_db()
+        app = make_app()
+        app.repo_path, app.diff_dir, app.ws_name = "repo", "out", "ws"
+        job = GitDiffApp._build_job(app, "out/diff.txt")
+        assert job.confirm_limit == int(difftool.const.DIFF_FILE_CONFIRM_LINES)
+
+    def test_ジョブはUIのキューとイベントに繋がる(self, stub_db):
+        stub_db()
+        app = make_app()
+        app.repo_path, app.diff_dir, app.ws_name = "repo", "out", "ws"
+        job = GitDiffApp._build_job(app, "out/diff.txt")
+        assert job.out_queue is app.ui_queue
+        assert job.cancel_event is app.cancel_event
+        assert job.pause_event is app.paused
+        assert job.local_dir_name == difftool.const.LOCAL_CHANGE

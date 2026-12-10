@@ -66,28 +66,29 @@ def _write(path, rel_path, content):
 # ----------------------------------------------------------------------
 # 画面なしで GitDiffApp のメソッドを駆動するための擬似self
 #
-# GitDiffApp は tk.Tk のサブクラスだが、状態管理とコピー処理のメソッドは
-# ウィジェットを「config(state=...) を持つオブジェクト」としてしか
-# 扱っていないため、擬似selfにバインドして呼び出せる。
-# （Phase 3 で DiffCopyJob に切り出したら、素直なテストに置き換える）
+# GitDiffApp は tk.Tk のサブクラスだが、UI側に残っているのは
+# 状態遷移とキューの受け取りだけで、ウィジェットを
+# 「config(state=...) を持つオブジェクト」としてしか扱っていないため、
+# 擬似selfにバインドして呼び出せる。
+#
+# コピー処理の本体は Phase 3 で core/job.py へ切り出したので、
+# そちらは擬似selfを使わず DiffCopyJob を直接テストする（test_job.py）。
 # ----------------------------------------------------------------------
 
 #: 擬似selfにバインドする GitDiffApp のメソッド
 FAKE_APP_METHODS = (
     "_apply_state",
     "_transition",
-    "_should_abort",
     "_watch_worker",
+    "_handle_worker_event",
     "_handle_confirm_request",
-    "_confirm_get_diff_files",
-    "_write_diff_list",
-    "_get_file_lines",
-    "_finish_execution",
     "_after_execution",
-    "_execute_worker",
-    "_execute_worker_local",
-    "file_copy_from_commit",
-    "file_copy_from_local",
+    "_finish_update",
+    "_set_branch_values",
+    "_set_commit_values",
+    "_show_error_later",
+    "_update_branches_worker",
+    "_update_commits_worker",
     "toggle_pause",
     "pause",
     "resume",
@@ -103,6 +104,14 @@ class FakeWidget:
         self.state = None
         self.text = None
         self.raise_on_config = raise_on_config
+        # combo["values"] = [...] の形の代入を受け取る
+        self.options = {}
+
+    def __setitem__(self, key, value):
+        self.options[key] = value
+
+    def __getitem__(self, key):
+        return self.options[key]
 
     def config(self, **kwargs):
         if self.raise_on_config:
@@ -147,6 +156,9 @@ def make_fake_app(settings_count=3, broken=None, **attrs):
         ws_name="test_ws",
     )
     app.paused.set()
+    # 実物の log() はログ欄のウィジェットに直接書き込む。
+    # テストでは log_queue に積んで、どちらの経路のログも同じ場所で検証する。
+    app.log = app.log_queue.put
     app._settings_widgets = tuple(
         widget(f"settings{i}") for i in range(settings_count)
     )
@@ -155,6 +167,10 @@ def make_fake_app(settings_count=3, broken=None, **attrs):
     app.pause_button = widget("pause")
     app._pause_widgets = (app.pause_button,)
     app._stop_widgets = (widget("stop"),)
+    app.branch1_combo = widget("branch1")
+    app.branch2_combo = widget("branch2")
+    app.commit1_combo = widget("commit1")
+    app.commit2_combo = widget("commit2")
 
     # 各メソッドは互いを self 経由で呼ぶため、擬似selfにバインドする
     for name in FAKE_APP_METHODS:
@@ -167,12 +183,130 @@ def make_fake_app(settings_count=3, broken=None, **attrs):
     return app
 
 
+def make_job(repo, out_dir, diff_file=None, **kwargs):
+    """
+    テスト用の DiffCopyJob を作る。
+
+    Args:
+        repo: リポジトリのパス（pathlib.Path でも可）
+        out_dir: 出力先ディレクトリ
+        diff_file: 差分一覧ファイル。省略時は out_dir/diff.txt
+        **kwargs: DiffCopyJob に渡す追加引数（confirm_limit など）
+
+    Returns:
+        DiffCopyJob: out_queue / cancel_event / pause_event を属性で参照できる
+    """
+    import queue
+    import threading
+
+    from core.job import DiffCopyJob
+
+    out_dir = str(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    pause_event = threading.Event()
+    pause_event.set()
+    params = dict(
+        repo_path=str(repo),
+        diff_dir=out_dir,
+        diff_file=diff_file or os.path.join(out_dir, "diff.txt"),
+        out_queue=queue.Queue(),
+        cancel_event=threading.Event(),
+        pause_event=pause_event,
+    )
+    params.update(kwargs)
+    return DiffCopyJob(**params)
+
+
+def logs_of(q):
+    """キューからログ本文だけを取り出す"""
+    from core.job import LogEvent
+
+    return [i.message for i in drain(q) if isinstance(i, LogEvent)]
+
+
 def drain(q):
     """キューの内容をすべて取り出してリストで返す"""
     items = []
     while not q.empty():
         items.append(q.get())
     return items
+
+
+class FakeUserSettings:
+    """db.db_user_settings.DbUserSettings の差し替え"""
+
+    def __init__(self, stored=None):
+        self.stored = stored or {}
+
+    def exists_user_setting_info(self, key):
+        return key in self.stored
+
+    def get_user_setting(self, key):
+        return self.stored.get(key, "")
+
+
+class FakeExcludedPath:
+    """db.db_excluded_path.DbExcludedPath の差し替え"""
+
+    def __init__(self, paths=None):
+        self.paths = paths or []
+        self.call_count = 0
+
+    def get_excluded_paths(self, ws_name):
+        self.call_count += 1
+        return list(self.paths)
+
+
+@pytest.fixture
+def stub_db(monkeypatch):
+    """実DB(sqlite)に触らないよう difftool のDBモジュールを差し替える"""
+    import types
+
+    import difftool
+
+    created = {}
+
+    def install(settings=None, excluded=None):
+        created["settings"] = FakeUserSettings(settings)
+        created["excluded"] = FakeExcludedPath(excluded)
+        monkeypatch.setattr(
+            difftool,
+            "dbus",
+            types.SimpleNamespace(DbUserSettings=lambda: created["settings"]),
+        )
+        monkeypatch.setattr(
+            difftool,
+            "dbexp",
+            types.SimpleNamespace(DbExcludedPath=lambda: created["excluded"]),
+        )
+        return created
+
+    return install
+
+
+@pytest.fixture
+def stub_messagebox(monkeypatch):
+    """ダイアログを黙らせる。呼ばれた内容を記録する。"""
+    import types
+
+    import difftool
+
+    calls = []
+
+    def askyesno(title, message, *args, **kwargs):
+        calls.append((title, message))
+        return False  # 「作業フォルダを開きますか？」には「いいえ」
+
+    monkeypatch.setattr(
+        difftool,
+        "messagebox",
+        types.SimpleNamespace(
+            askyesno=askyesno,
+            showerror=lambda *a, **k: calls.append(("showerror", a)),
+            showinfo=lambda *a, **k: calls.append(("showinfo", a)),
+        ),
+    )
+    return calls
 
 
 @pytest.fixture

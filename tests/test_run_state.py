@@ -10,6 +10,7 @@ IDLE = RunState.IDLE
 RUNNING = RunState.RUNNING
 PAUSED = RunState.PAUSED
 STOPPING = RunState.STOPPING
+UPDATING = RunState.UPDATING
 
 
 class TestTransitions:
@@ -38,10 +39,25 @@ class TestTransitions:
     @pytest.mark.parametrize(
         "action", [Action.PAUSE, Action.RESUME, Action.STOP, Action.FINISH]
     )
-    def test_待機中は実行以外の操作を受け付けない(self, action):
+    def test_待機中は実行開始以外の操作を受け付けない(self, action):
         assert run_state.next_state(IDLE, action) is None
 
-    @pytest.mark.parametrize("state", [RUNNING, PAUSED, STOPPING])
+    def test_待機中は一覧更新を開始できる(self):
+        assert run_state.next_state(IDLE, Action.UPDATE) is UPDATING
+
+    def test_一覧更新中は一覧更新を二重起動できない(self):
+        for state in [RUNNING, PAUSED, STOPPING, UPDATING]:
+            assert run_state.next_state(state, Action.UPDATE) is None
+
+    def test_一覧更新は中断でき終了で待機に戻る(self):
+        assert run_state.next_state(UPDATING, Action.STOP) is STOPPING
+        assert run_state.next_state(UPDATING, Action.FINISH) is IDLE
+
+    def test_一覧更新中は一時停止再開を受け付けない(self):
+        assert run_state.next_state(UPDATING, Action.PAUSE) is None
+        assert run_state.next_state(UPDATING, Action.RESUME) is None
+
+    @pytest.mark.parametrize("state", [RUNNING, PAUSED, STOPPING, UPDATING])
     def test_実行中は二重起動できない(self, state):
         assert run_state.next_state(state, Action.EXECUTE) is None
 
@@ -66,7 +82,7 @@ class TestTransitions:
 class TestIsBusy:
     def test_待機中のみ非ビジー(self):
         assert run_state.is_busy(IDLE) is False
-        for state in [RUNNING, PAUSED, STOPPING]:
+        for state in [RUNNING, PAUSED, STOPPING, UPDATING]:
             assert run_state.is_busy(state) is True
 
 
@@ -84,6 +100,8 @@ class TestStateView:
         RUNNING: (False, False, False, True, True, False),
         PAUSED: (False, False, False, True, True, True),
         STOPPING: (False, False, False, False, False, False),
+        # 一覧更新中は一時停止できない（gitの実行を途中で止める余地がない）
+        UPDATING: (False, False, False, False, True, False),
     }
 
     @pytest.mark.parametrize("state", list(RunState), ids=lambda s: s.name)

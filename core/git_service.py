@@ -124,6 +124,37 @@ class GitService:
         return git_paths.parse_porcelain_z(stdout)
 
     # ------------------------------------------------------------------
+    # ブランチ・コミット一覧
+    # ------------------------------------------------------------------
+
+    def list_branches(self):
+        """
+        ローカルで追跡しているブランチ名の一覧を取得する
+
+        先頭の "* "（カレントブランチの印）を落として返す。
+
+        Returns:
+            list[str]: ブランチ名のリスト
+        """
+        stdout = self.run_text(["branch"])
+        return [line.strip().lstrip("* ").strip() for line in stdout.splitlines()]
+
+    def commit_log(self, options):
+        """
+        `git log` を実行し、出力を行のリストで返す
+
+        書式や件数のオプションは呼び出し側（ユーザー設定を持つ側）が組み立てる。
+
+        Args:
+            options (list[str]): `git log` に渡す引数
+
+        Returns:
+            list[str]: 出力の各行
+        """
+        stdout = self.run_text(["log"] + list(options))
+        return stdout.splitlines()
+
+    # ------------------------------------------------------------------
     # ファイル内容の取り出し
     # ------------------------------------------------------------------
 

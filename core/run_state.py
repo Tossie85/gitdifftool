@@ -37,6 +37,8 @@ class RunState(Enum):
     PAUSED = "paused"
     #: 中断を受け付け、ワーカーの終了を待っている
     STOPPING = "stopping"
+    #: ブランチ/コミット一覧の更新中（一時停止の概念がないため一時停止は不可）
+    UPDATING = "updating"
 
 
 class Action(Enum):
@@ -44,6 +46,8 @@ class Action(Enum):
 
     #: 実行開始
     EXECUTE = "execute"
+    #: ブランチ/コミット一覧の更新開始
+    UPDATE = "update"
     #: 一時停止
     PAUSE = "pause"
     #: 再開
@@ -65,6 +69,10 @@ _TRANSITIONS = {
     (RunState.RUNNING, Action.FINISH): RunState.IDLE,
     (RunState.PAUSED, Action.FINISH): RunState.IDLE,
     (RunState.STOPPING, Action.FINISH): RunState.IDLE,
+    # ブランチ/コミット更新も実行と同じ枠で扱い、実行との二重起動を防ぐ
+    (RunState.IDLE, Action.UPDATE): RunState.UPDATING,
+    (RunState.UPDATING, Action.STOP): RunState.STOPPING,
+    (RunState.UPDATING, Action.FINISH): RunState.IDLE,
 }
 
 
@@ -150,6 +158,16 @@ _VIEWS = {
         log_tools=False,
         pause=False,
         stop=False,
+        show_resume_label=False,
+    ),
+    # 一覧更新中。git呼び出しの途中で一時停止できる余地がないため一時停止は不可。
+    # 中断は、大きなリポジトリで時間がかかる場合の逃げ道として有効にする。
+    RunState.UPDATING: StateView(
+        settings=False,
+        execute=False,
+        log_tools=False,
+        pause=False,
+        stop=True,
         show_resume_label=False,
     ),
 }
